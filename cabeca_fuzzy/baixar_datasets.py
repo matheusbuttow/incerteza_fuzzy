@@ -28,7 +28,7 @@ def limpar(X, y):
     X = X.copy()
     for c in list(X.columns):
         col = X[c]
-        if col.dtype == object or str(col.dtype) == "category":
+        if not pd.api.types.is_numeric_dtype(col) or isinstance(col.dtype, pd.CategoricalDtype):
             if col.nunique() > 0.9 * len(col):            # identificador (um valor por linha): sai
                 X = X.drop(columns=c)
                 continue
