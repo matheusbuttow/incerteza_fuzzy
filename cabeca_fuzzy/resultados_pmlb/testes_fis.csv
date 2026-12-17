@@ -1,0 +1,33 @@
+comparacao,metrica,dif_mediana,p,maior,menor
+globais na calibração − globais nas regras,acuracia,-0.001231546231546199,0.8128711544586164,7,10
+globais na calibração − globais nas regras,nll,0.004011705000000004,0.3692169189453125,9,9
+globais na calibração − globais nas regras,ece,-0.0033384741904111523,0.34654998779296875,8,10
+globais na calibração − globais nas regras,auroc_erro,-0.005432097921807322,0.12973785400390625,6,12
++ camadas do meio − globais na calibração,acuracia,0.0,0.5693651928852901,8,8
++ camadas do meio − globais na calibração,nll,-0.010743265000000002,0.49507904052734375,7,11
++ camadas do meio − globais na calibração,ece,0.003208802737208749,0.16735076904296875,12,6
++ camadas do meio − globais na calibração,auroc_erro,-0.002543151425332568,0.9661178588867188,8,10
++ camadas do meio (Choquet) − + camadas do meio,acuracia,0.0,0.40153441947093693,7,6
++ camadas do meio (Choquet) − + camadas do meio,nll,0.0003520989999999981,0.7987060546875,9,9
++ camadas do meio (Choquet) − + camadas do meio,ece,0.0007478059963745994,0.44229888916015625,10,8
++ camadas do meio (Choquet) − + camadas do meio,auroc_erro,0.004587384568705222,0.83172607421875,10,8
+globais na calibração − só A_k,acuracia,-0.0037185037185037406,0.437890005937993,6,10
+globais na calibração − só A_k,nll,0.017077630000000017,0.0599365234375,13,5
+globais na calibração − só A_k,ece,0.00018035441637035028,0.34654998779296875,9,9
+globais na calibração − só A_k,auroc_erro,0.001465621978433751,0.7660293579101562,11,7
++ camadas do meio − só A_k,acuracia,-0.003073593073593117,0.17873740941968186,5,11
++ camadas do meio − só A_k,nll,0.005896238499999998,0.2645263671875,13,5
++ camadas do meio − só A_k,ece,0.006409750582077848,0.0736846923828125,13,5
++ camadas do meio − só A_k,auroc_erro,-0.00279930765552705,1.0,8,10
+só A_k − softmax da rede,acuracia,-0.00045454545454548523,0.43469182431366393,8,9
+só A_k − softmax da rede,nll,-0.062977445,0.0023345947265625,4,14
+só A_k − softmax da rede,ece,-0.010817171884821649,0.00400543212890625,5,13
+só A_k − softmax da rede,auroc_erro,0.006542522860977451,0.30379486083984375,11,7
+globais na calibração − softmax da rede,acuracia,-0.003905227192898375,0.3379511193917152,7,11
+globais na calibração − softmax da rede,nll,-0.035475467000000004,0.0987396240234375,7,11
+globais na calibração − softmax da rede,ece,-0.008648637140149299,0.00400543212890625,3,15
+globais na calibração − softmax da rede,auroc_erro,0.012797629451728076,0.2121429443359375,12,6
++ camadas do meio − softmax da rede,acuracia,-0.0009090909090909149,0.4631068149666542,8,9
++ camadas do meio − softmax da rede,nll,-0.03222148750000001,0.11870574951171875,8,10
++ camadas do meio − softmax da rede,ece,-0.006067107839380344,0.11870574951171875,8,10
++ camadas do meio − softmax da rede,auroc_erro,0.0077494996598994614,0.468292236328125,9,9

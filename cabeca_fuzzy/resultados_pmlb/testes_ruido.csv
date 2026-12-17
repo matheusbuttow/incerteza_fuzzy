@@ -1,0 +1,61 @@
+ruido,comparacao,metrica,dif_mediana,p,maior,menor
+0.0,+ camadas do meio − softmax + temperatura,acuracia,-0.0009090909090909149,0.4631068149666542,8,9
+0.0,+ camadas do meio − softmax + temperatura,nll,0.027091409999999996,0.15404510498046875,14,4
+0.0,+ camadas do meio − softmax + temperatura,ece,0.004759225198568499,0.01593017578125,15,3
+0.0,+ camadas do meio − softmax + temperatura,auroc_erro,0.002714121669672609,0.468292236328125,9,9
+0.0,+ camadas do meio − globais na calibração,acuracia,0.0,0.5693651928852901,8,8
+0.0,+ camadas do meio − globais na calibração,nll,-0.010743265000000002,0.49507904052734375,7,11
+0.0,+ camadas do meio − globais na calibração,ece,0.003208802737208749,0.16735076904296875,12,6
+0.0,+ camadas do meio − globais na calibração,auroc_erro,-0.002543151425332568,0.9661178588867188,8,10
+0.0,+ camadas do meio (Choquet) − + camadas do meio,acuracia,0.0,0.40153441947093693,7,6
+0.0,+ camadas do meio (Choquet) − + camadas do meio,nll,0.0003520989999999981,0.7987060546875,9,9
+0.0,+ camadas do meio (Choquet) − + camadas do meio,ece,0.0007478059963745994,0.44229888916015625,10,8
+0.0,+ camadas do meio (Choquet) − + camadas do meio,auroc_erro,0.004587384568705222,0.83172607421875,10,8
+0.0,só A_k − softmax + temperatura,acuracia,-0.00045454545454548523,0.43469182431366393,8,9
+0.0,só A_k − softmax + temperatura,nll,0.008309603500000004,0.6396942138671875,11,7
+0.0,só A_k − softmax + temperatura,ece,0.0017884955758398497,0.7018814086914062,10,8
+0.0,só A_k − softmax + temperatura,auroc_erro,0.011435383580100489,0.34654998779296875,10,8
+0.0,globais na calibração − softmax + temperatura,acuracia,-0.003905227192898375,0.3379511193917152,7,11
+0.0,globais na calibração − softmax + temperatura,nll,0.02523749999999999,0.12973785400390625,14,4
+0.0,globais na calibração − softmax + temperatura,ece,0.0047284552598188,0.03423309326171875,14,4
+0.0,globais na calibração − softmax + temperatura,auroc_erro,0.0068190785916938945,0.30379486083984375,10,8
+0.2,+ camadas do meio − softmax + temperatura,acuracia,0.012321012321012292,0.00157928466796875,15,3
+0.2,+ camadas do meio − softmax + temperatura,nll,-0.06426632999999995,0.0001068115234375,3,15
+0.2,+ camadas do meio − softmax + temperatura,ece,-0.0010218693838049,0.6396942138671875,8,10
+0.2,+ camadas do meio − softmax + temperatura,auroc_erro,0.03125442950459023,0.00014495849609375,16,2
+0.2,+ camadas do meio − globais na calibração,acuracia,0.006437679967091714,0.0005340576171875,15,3
+0.2,+ camadas do meio − globais na calibração,nll,-0.031788195000000005,0.0023345947265625,2,16
+0.2,+ camadas do meio − globais na calibração,ece,0.00037023204384425273,0.6705245971679688,10,8
+0.2,+ camadas do meio − globais na calibração,auroc_erro,0.012504325281613216,0.44229888916015625,11,7
+0.2,+ camadas do meio (Choquet) − + camadas do meio,acuracia,0.0,0.7332713908212207,8,7
+0.2,+ camadas do meio (Choquet) − + camadas do meio,nll,0.0005909049999999888,0.522613525390625,11,7
+0.2,+ camadas do meio (Choquet) − + camadas do meio,ece,0.0014246511292011536,0.8650436401367188,10,8
+0.2,+ camadas do meio (Choquet) − + camadas do meio,auroc_erro,0.0008932862657542451,0.6705245971679688,10,8
+0.2,só A_k − softmax + temperatura,acuracia,0.002727272727272856,0.1476602555616499,12,4
+0.2,só A_k − softmax + temperatura,nll,-0.023727844999999984,0.0138702392578125,4,14
+0.2,só A_k − softmax + temperatura,ece,0.00333093919296055,0.7987060546875,11,7
+0.2,só A_k − softmax + temperatura,auroc_erro,0.020521157138855217,0.0028076171875,16,2
+0.2,globais na calibração − softmax + temperatura,acuracia,0.007587412587412634,0.06150392570318533,11,6
+0.2,globais na calibração − softmax + temperatura,nll,-0.03159507499999997,0.0065765380859375,4,14
+0.2,globais na calibração − softmax + temperatura,ece,-0.0009632590006697986,0.34654998779296875,9,9
+0.2,globais na calibração − softmax + temperatura,auroc_erro,0.035020440557828325,0.0023345947265625,15,3
+0.4,+ camadas do meio − softmax + temperatura,acuracia,0.01659673659673666,0.0035993565836257646,14,3
+0.4,+ camadas do meio − softmax + temperatura,nll,-0.19860506499999997,7.62939453125e-06,0,18
+0.4,+ camadas do meio − softmax + temperatura,ece,-0.008107591366719253,0.0182342529296875,5,13
+0.4,+ camadas do meio − softmax + temperatura,auroc_erro,0.08536164215577557,0.0001068115234375,17,1
+0.4,+ camadas do meio − globais na calibração,acuracia,0.009112196783429616,0.00860742903798411,12,5
+0.4,+ camadas do meio − globais na calibração,nll,-0.02749375499999998,0.0008392333984375,2,16
+0.4,+ camadas do meio − globais na calibração,ece,-0.0018843106910435524,0.550872802734375,9,9
+0.4,+ camadas do meio − globais na calibração,auroc_erro,0.014399004183394182,0.02081298828125,12,6
+0.4,+ camadas do meio (Choquet) − + camadas do meio,acuracia,-0.0012315462315462544,0.25598851167013814,5,10
+0.4,+ camadas do meio (Choquet) − + camadas do meio,nll,0.004355177999999998,0.030364990234375,12,6
+0.4,+ camadas do meio (Choquet) − + camadas do meio,ece,0.0039242594485933,0.24620819091796875,13,5
+0.4,+ camadas do meio (Choquet) − + camadas do meio,auroc_erro,0.0005984299206324706,1.0,10,8
+0.4,só A_k − softmax + temperatura,acuracia,-0.00038850038850035684,0.8870529802683628,8,9
+0.4,só A_k − softmax + temperatura,nll,-0.0281320975,1.52587890625e-05,1,17
+0.4,só A_k − softmax + temperatura,ece,-0.004980372662926051,0.0897674560546875,6,12
+0.4,só A_k − softmax + temperatura,auroc_erro,0.024999306910334418,0.0005340576171875,16,2
+0.4,globais na calibração − softmax + temperatura,acuracia,0.009740259740259827,0.16735076904296875,12,6
+0.4,globais na calibração − softmax + temperatura,nll,-0.08701629999999994,3.814697265625e-05,2,16
+0.4,globais na calibração − softmax + temperatura,ece,-0.0039758065234654,0.28372955322265625,5,13
+0.4,globais na calibração − softmax + temperatura,auroc_erro,0.07581927727636645,0.00104522705078125,15,3

@@ -1,0 +1,34 @@
+familia,termo,mean,std,min,max,tipo
+confianca,A,0.388,0.202,0.16,0.88,shapley
+confianca,H_media,0.298,0.194,0.005,0.657,shapley
+confianca,J,0.313,0.146,0.014,0.517,shapley
+conflito,alinhamento,0.321,0.185,0.063,0.854,shapley
+conflito,massa_ortogonal,0.198,0.094,0.033,0.407,shapley
+conflito,suporte_contra,0.482,0.216,0.073,0.897,shapley
+convergencia,coerencia,0.422,0.232,0.029,0.774,shapley
+convergencia,direcao_final,0.578,0.232,0.226,0.971,shapley
+esforco,arco,0.325,0.2,0.004,0.628,shapley
+esforco,esforco_tardio,0.293,0.136,0.088,0.595,shapley
+esforco,magnitude_rel_max,0.382,0.214,0.161,0.823,shapley
+familiaridade,delta,0.505,0.148,0.24,0.75,shapley
+familiaridade,nu,0.495,0.148,0.25,0.76,shapley
+oscilacao,D,0.299,0.102,0.009,0.41,shapley
+oscilacao,TV,0.336,0.084,0.196,0.54,shapley
+oscilacao,curvatura,0.365,0.138,0.179,0.607,shapley
+oscilacao_k,TV_k,0.555,0.134,0.31,0.763,shapley
+oscilacao_k,reversoes_k,0.445,0.134,0.237,0.69,shapley
+confianca,A x J,-0.065,0.228,-0.974,0.023,interacao
+confianca,H_media x A,0.006,0.056,-0.051,0.168,interacao
+confianca,H_media x J,-0.007,0.028,-0.05,0.064,interacao
+conflito,massa_ortogonal x alinhamento,-0.013,0.026,-0.091,0.021,interacao
+conflito,suporte_contra x alinhamento,-0.024,0.067,-0.268,0.034,interacao
+conflito,suporte_contra x massa_ortogonal,-0.006,0.02,-0.043,0.031,interacao
+convergencia,coerencia x direcao_final,-0.025,0.035,-0.095,0.038,interacao
+esforco,arco x magnitude_rel_max,-0.003,0.026,-0.057,0.046,interacao
+esforco,esforco_tardio x arco,-0.022,0.07,-0.288,0.031,interacao
+esforco,esforco_tardio x magnitude_rel_max,0.019,0.265,-0.516,0.96,interacao
+familiaridade,nu x delta,-0.008,0.074,-0.263,0.072,interacao
+oscilacao,TV x D,0.001,0.003,-0.001,0.01,interacao
+oscilacao,curvatura x D,-0.003,0.031,-0.081,0.05,interacao
+oscilacao,curvatura x TV,0.049,0.214,-0.068,0.897,interacao
+oscilacao_k,reversoes_k x TV_k,-0.001,0.039,-0.071,0.058,interacao
