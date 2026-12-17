@@ -41,6 +41,25 @@ def limpar(X, y):
     ok = ~pd.isna(y)
     return X[ok], y[ok]
 
+def buscar(nome):
+    """Baixa do OpenML. Usa o leitor 'liac-arff': o leitor padrão do scikit-learn quebra com o
+    pandas 3 quando as categorias são números ou true/false (wine, zoo, dermatology, wdbc).
+    Se o arquivo for esparso (Australian), tenta de novo com as_frame=False."""
+    erros = []
+    for como_tabela in (True, False):
+        try:
+            d = fetch_openml(name=nome, version=1, as_frame=como_tabela, parser="liac-arff")
+        except Exception as e:
+            erros.append(f"{type(e).__name__}: {str(e)[:80]}")
+            continue
+        X, y = d.data, d.target
+        if not como_tabela:
+            X = X.toarray() if hasattr(X, "toarray") else np.asarray(X)
+            X = pd.DataFrame(X, columns=d.feature_names)
+            y = pd.Series(np.asarray(y).ravel())
+        return X, y
+    raise RuntimeError(" | ".join(erros))
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--saida", default="dados_tabulares")
@@ -48,8 +67,7 @@ def main():
     os.makedirs(a.saida, exist_ok=True)
     for arquivo, nome in DATASETS.items():
         try:
-            d = fetch_openml(name=nome, version=1, as_frame=True, parser="auto")
-            X, y = limpar(d.data, d.target)
+            X, y = limpar(*buscar(nome))
             df = X.assign(classe=y.astype(str).values)
             df.to_csv(os.path.join(a.saida, f"{arquivo}.csv"), index=False)
             print(f"{arquivo:25s} {len(df):5d} exemplos, {X.shape[1]:3d} atributos, {df.classe.nunique()} classes")
