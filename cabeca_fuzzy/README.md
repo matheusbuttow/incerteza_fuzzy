@@ -58,12 +58,16 @@ Roda na CPU. Cada dataset × semente leva de 5 a 30 segundos.
 
 ## Resultados nos datasets públicos
 
-Estão em `resultados_pmlb/`: 6 datasets do PMLB × 3 sementes. O relatório completo é o `REPORT.md`.
+Em `resultados_pmlb/` (6 datasets do PMLB × 3 sementes); o relatório completo é o `REPORT.md`, seção 7. Todas as versões rodaram nas mesmas condições. Acurácia média:
 
-| Ruído | Rede (softmax + temperatura) | Fuzzy + camadas do meio |
-|---|---|---|
-| 0% | 0,910 | 0,909 |
-| 20% | 0,845 | **0,877** |
-| 40% | 0,789 | **0,836** |
+| Ruído | softmax + temperatura | v1 inicial (média) | v5 fuzzy + camadas do meio (média) | v5 (Choquet) | LR condicional | LR multinomial |
+|---|---|---|---|---|---|---|
+| 0% | 0,910 | 0,910 | 0,909 | 0,910 | 0,916 | 0,914 |
+| 20% | 0,845 | 0,864 | 0,877 | 0,877 | 0,874 | 0,877 |
+| 40% | 0,789 | 0,809 | 0,836 | 0,834 | 0,831 | 0,832 |
 
-Sem ruído, o fuzzy empata com a rede. Com ruído, corrige parte dos erros, porque as primeiras camadas e as do meio ainda apontam para a classe certa. A integral de Choquet empatou com a média.
+- **Com ruído, a v5 ganha da rede e das versões anteriores** (Wilcoxon com Holm, p ≤ 0,034 com 40%).
+- **Empata com regressões logísticas que usam as mesmas features:** o ganho vem das features das primeiras camadas e do meio. O fuzzy acrescenta regras legíveis.
+- **A integral de Choquet empata com a média.**
+
+Para rodar todas as versões e métricas: o script já inclui tudo (as `CONFIGS` em `analise_features.py`, mais as duas logísticas).

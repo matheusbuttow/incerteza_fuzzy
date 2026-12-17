@@ -43,6 +43,7 @@ FAMILIAS_CLASSE = {"suporte_k": ["A_k"],
                    "conflito_k": ["suporte_contra_k"],
                    "convergencia_k": ["coerencia_k"],
                    "esforco_k": ["esforco_tardio_k"]}
+FAMILIAS_OSC = {"oscilacao_k": ["reversoes_k", "TV_k"]}       # só na versão inicial (saiu por piorar o FIS)
 FAMILIAS_MEIO = {"inicio_k": ["inicio_k"],                   # classe k nas primeiras camadas
                  "meio_k": ["meio_k"],                       # classe k nas camadas do meio
                  "votos_k": ["votos_k", "estabiliza_k"],
@@ -364,23 +365,88 @@ def temperatura(prob, y):
     nll = lambda lt: -np.log(aplicar_temperatura(prob, np.exp(lt))[np.arange(len(y)), y] + EPS).mean()
     return float(np.exp(minimize_scalar(nll, bounds=(-3, 3), method="bounded").x))
 
+def treinar_logistica_condicional(fams_fis, y_fis, fams_te, seed, epocas=300):
+    """Concorrente linear com a MESMA estrutura do FIS: logit_k = beta(x) * (w . v_k + b), um w compartilhado pelas classes;
+    as famílias globais entram só em beta(x) = exp(u0 + u . g), como no calibrador. Sem regras fuzzy."""
+    torch.manual_seed(seed)
+    nomes_g = [f for f in fams_fis if f in FAMILIAS_GLOBAIS]
+    nomes_c = [f for f in fams_fis if f not in FAMILIAS_GLOBAIS]
+    def fundir(fams):
+        V = torch.stack([fams[f].mean(-1) for f in nomes_c], -1)                     # (N, K, nc)
+        G = torch.stack([fams[f].mean(-1) for f in nomes_g], -1) if nomes_g else None
+        return V, G
+    V0, G0 = fundir(fams_fis)
+    w = nn.Parameter(torch.zeros(V0.shape[-1])); b = nn.Parameter(torch.zeros(()))
+    u = nn.Parameter(torch.zeros(G0.shape[-1] if G0 is not None else 0)); u0 = nn.Parameter(torch.zeros(()))
+    opt = torch.optim.Adam([w, b, u, u0], lr=0.05)
+    def logits(fams):
+        V, G = fundir(fams)
+        beta = torch.exp(u0 + (G @ u if G is not None else 0.0))
+        return beta[:, None] * (V @ w + b) if G is not None else torch.exp(u0) * (V @ w + b)
+    N = V0.shape[0]
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(N, generator=g)
+    i_tr, i_va = perm[N // 5:], perm[:N // 5]
+    sub = lambda fams, i: {f: x[i] for f, x in fams.items()}
+    f_tr, f_va = sub(fams_fis, i_tr), sub(fams_fis, i_va)
+    yt = torch.tensor(y_fis)
+    melhor, estado = np.inf, None
+    for ep in range(epocas):
+        opt.zero_grad()
+        nn.functional.cross_entropy(logits(f_tr), yt[i_tr]).backward()
+        opt.step()
+        if ep % 10 == 9:
+            with torch.no_grad():
+                nll = nn.functional.cross_entropy(logits(f_va), yt[i_va]).item()
+            if nll < melhor:
+                melhor, estado = nll, [t.detach().clone() for t in (w, b, u, u0)]
+    with torch.no_grad():
+        for t, e in zip((w, b, u, u0), estado):
+            t.copy_(e)
+        return torch.softmax(logits(fams_te), 1).numpy()
+
+def treinar_logistica_multinomial(fams_fis, y_fis, fams_te, K):
+    """Concorrente comum: regressão logística multinomial (scikit-learn) com todas as features lado a lado."""
+    def matriz(fams):
+        cols = [(x.mean(-1) if x.dim() == 3 else x.mean(-1)[:, None].expand(-1, 1)) for f, x in fams.items() if f not in FAMILIAS_GLOBAIS]
+        glob = [x.mean(-1)[:, None] for f, x in fams.items() if f in FAMILIAS_GLOBAIS]
+        return torch.cat([c.reshape(c.shape[0], -1) for c in cols] + glob, 1).numpy()
+    lr = LogisticRegression(C=1.0, max_iter=3000).fit(matriz(fams_fis), y_fis)
+    prob = np.zeros((next(iter(fams_te.values())).shape[0], K))
+    prob[:, lr.classes_] = lr.predict_proba(matriz(fams_te))
+    return prob
+
+def aurc(prob, y):
+    """Área sob a curva risco-cobertura: taxa de erro média quando se aceitam só as k respostas mais confiantes, k = 1..N."""
+    ordem = np.argsort(-prob.max(1), kind="stable")
+    erros = (prob.argmax(1)[ordem] != y[ordem]).astype(float)
+    return (np.cumsum(erros) / np.arange(1, len(y) + 1)).mean()
+
 def avaliar(prob, y):
+    from sklearn.metrics import f1_score
     pred = prob.argmax(1)
     erro = (pred != y).astype(int)
-    return dict(acuracia=(pred == y).mean(), nll=-np.log(prob[np.arange(len(y)), y] + EPS).mean(), ece=ece(prob, y),
-                auroc_erro=roc_auc_score(erro, 1 - prob.max(1)) if 0 < erro.sum() < len(erro) else np.nan)
+    um = np.eye(prob.shape[1])[y]
+    return dict(acuracia=(pred == y).mean(), f1_macro=f1_score(y, pred, average="macro"),
+                nll=-np.log(prob[np.arange(len(y)), y] + EPS).mean(), brier=((prob - um) ** 2).sum(1).mean(),
+                ece=ece(prob, y), auroc_erro=roc_auc_score(erro, 1 - prob.max(1)) if 0 < erro.sum() < len(erro) else np.nan,
+                aurc=aurc(prob, y))
 
 # configurações comparadas: (nome, famílias por classe, famílias globais, papel das globais, fusão)
+_C = list(FAMILIAS_CLASSE); _O = list(FAMILIAS_OSC); _M = list(FAMILIAS_MEIO); _G = list(FAMILIAS_GLOBAIS)
 CONFIGS = [
-    ("só A_k", ["suporte_k"], [], "regras", "media"),
-    ("globais nas regras", list(FAMILIAS_CLASSE), list(FAMILIAS_GLOBAIS), "regras", "media"),
-    ("globais na calibração", list(FAMILIAS_CLASSE), list(FAMILIAS_GLOBAIS), "calibracao", "media"),
-    ("+ camadas do meio", list(FAMILIAS_CLASSE) + list(FAMILIAS_MEIO), list(FAMILIAS_GLOBAIS), "calibracao", "media"),
-    ("+ camadas do meio (Choquet)", list(FAMILIAS_CLASSE) + list(FAMILIAS_MEIO), list(FAMILIAS_GLOBAIS), "calibracao", "choquet"),
+    ("v1 inicial (média)",         _C + _O, _G, "regras", "media"),
+    ("v1 inicial (representante)", _C + _O, _G, "regras", "representante"),
+    ("v1 inicial (Choquet)",       _C + _O, _G, "regras", "choquet"),
+    ("v2 sem oscilação_k",         _C,      _G, "regras", "media"),
+    ("v3 só A_k",                  ["suporte_k"], [], "regras", "media"),
+    ("v4 globais na calibração",   _C,      _G, "calibracao", "media"),
+    ("v5 + camadas do meio (média)",   _C + _M, _G, "calibracao", "media"),
+    ("v5 + camadas do meio (Choquet)", _C + _M, _G, "calibracao", "choquet"),
 ]
 
 def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
-    todas = FAMILIAS_CLASSE | FAMILIAS_MEIO | FAMILIAS_GLOBAIS
+    todas = FAMILIAS_CLASSE | FAMILIAS_OSC | FAMILIAS_MEIO | FAMILIAS_GLOBAIS
     linhas, shap, regras = [], [], []
     linhas.append(dict(config="softmax da rede", **avaliar(prob_rede[i_te], y[i_te])))
     T = temperatura(prob_rede[i_fis], y[i_fis])
@@ -399,11 +465,21 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
                     shap.append(dict(config=cfg, familia=f, termo=mtr, tipo="shapley", valor=phi[i]))
                 for (i, j), v in inter.items():
                     shap.append(dict(config=cfg, familia=f, termo=f"{todas[f][i]} x {todas[f][j]}", tipo="interacao", valor=v))
-        if cal is not None and cfg == "+ camadas do meio":
+        if cal is not None and cfg == "v5 + camadas do meio (média)":
             w = cal.w.detach().numpy()
             for i, f in enumerate([f for f in fam if f in FAMILIAS_GLOBAIS]):
                 for t, termo in enumerate(("baixa", "média", "alta")):
                     regras.append(dict(familia=f, termo=termo, peso=w[i, t]))
+    # concorrentes não fuzzy: mesmas famílias e mesmos dados limpos da v5
+    fc = list(FAMILIAS_CLASSE) + list(FAMILIAS_MEIO); fg = list(FAMILIAS_GLOBAIS)
+    fam = {f: todas[f] for f in fc + fg}
+    esc = orientar_e_escolher(gl, pc, i_fis, y, yhat, fam)
+    f_fis = montar_entradas(gl, pc, i_fis, i_fis, "media", esc, fam)
+    f_te = montar_entradas(gl, pc, i_fis, i_te, "media", esc, fam)
+    linhas.append(dict(config="logística condicional (mesmas features)",
+                       **avaliar(treinar_logistica_condicional(f_fis, y[i_fis], f_te, seed), y[i_te])))
+    linhas.append(dict(config="logística multinomial (mesmas features)",
+                       **avaliar(treinar_logistica_multinomial(f_fis, y[i_fis], f_te, prob_rede.shape[1]), y[i_te])))
     out = [pd.DataFrame(x).assign(dataset=nome, semente=seed) for x in (linhas, shap, regras)]
     return out
 
@@ -503,7 +579,7 @@ def main():
     pd.concat(regras).to_csv(os.path.join(a.saida, "regras_calibracao.csv"), index=False)
     pd.concat(infos).to_csv(os.path.join(a.saida, "informacao_por_classe.csv"), index=False)
     pd.DataFrame(confs).to_csv(os.path.join(a.saida, "conferencia.csv"), index=False)
-    print(pd.concat(res).groupby(["ruido", "config"])[["acuracia", "nll", "ece", "auroc_erro"]].mean().round(3).to_string())
+    print(pd.concat(res).groupby(["ruido", "config"])[["acuracia", "f1_macro", "nll", "brier", "ece", "auroc_erro", "aurc"]].mean().round(3).to_string())
 
 if __name__ == "__main__":
     main()
