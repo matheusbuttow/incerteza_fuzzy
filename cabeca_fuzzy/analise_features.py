@@ -24,7 +24,7 @@ from sklearn.metrics import roc_auc_score
 
 SEMENTES = (42, 7, 2026)
 EPS = 1e-6
-torch.set_num_threads(2)
+torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 2)))
 
 GLOBAIS = ["p", "curvatura", "cos_consecutivo", "alinhamento", "massa_ortogonal", "coerencia", "direcao_final",
            "esforco_tardio", "arco", "magnitude_rel_max", "suporte_contra", "TV", "D", "H_media", "A", "J", "nu", "delta"]
@@ -380,7 +380,7 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
         prob = torch.softmax(logits(fams_te), 1).numpy()
     return (prob, fus, cal, melhor) if com_nll else (prob, fus, cal)
 
-def treinar_fis_escolhido(fams_fis, y_fis, fams_te, modo, seed, papel_global, dobras=5):
+def treinar_fis_escolhido(fams_fis, y_fis, fams_te, modo, seed, papel_global, dobras=3):
     """v6: escolhe (L, lam) de GRADE_FIS pela NLL média numa validação cruzada de `dobras` partes DENTRO da parte do FIS
     (com poucos exemplos, uma única validação de 20% escolhe por sorte); depois treina de novo com o escolhido."""
     from sklearn.model_selection import StratifiedKFold, KFold
@@ -622,11 +622,19 @@ def main():
     os.makedirs(a.saida, exist_ok=True)
     csvs = list(a.csvs) + [baixar_pmlb(n, os.path.join(a.saida, "dados_pmlb")) for n in a.pmlb]
     res, shaps, regras, infos, confs = [], [], [], [], []
+    arq = os.path.join(a.saida, "resultados.csv")
+    feitas = set()
+    if os.path.exists(arq):                                    # retoma uma rodada interrompida
+        ant = pd.read_csv(arq); res.append(ant)
+        feitas = set(zip(ant.ruido.round(4), ant.dataset, ant.semente))
+        print(f"retomando: {len(feitas)} rodadas já feitas", flush=True)
     for taxa in a.ruido:
         for c in csvs:
             nome = os.path.splitext(os.path.basename(c))[0]
             X, y = ler_csv(c)
             for s in a.sementes:
+                if (round(taxa, 4), nome, s) in feitas:
+                    continue
                 t0 = time.time(); r = rodar_uma(X, y, s, nome, ruido=taxa)
                 res.append(r["res"].assign(ruido=taxa)); shaps.append(r["shap"].assign(ruido=taxa))
                 regras.append(r["regras"].assign(ruido=taxa)); infos.append(r["info"].assign(ruido=taxa))
@@ -634,10 +642,11 @@ def main():
                 pd.concat(res).to_csv(os.path.join(a.saida, "resultados.csv"), index=False)
                 print(f"ruído {taxa:.0%}", nome, s, f"{time.time()-t0:.0f}s",
                       r["res"].set_index("config")["acuracia"].round(3).to_dict(), flush=True)
-    pd.concat(shaps).to_csv(os.path.join(a.saida, "shapley.csv"), index=False)
-    pd.concat(regras).to_csv(os.path.join(a.saida, "regras_calibracao.csv"), index=False)
-    pd.concat(infos).to_csv(os.path.join(a.saida, "informacao_por_classe.csv"), index=False)
-    pd.DataFrame(confs).to_csv(os.path.join(a.saida, "conferencia.csv"), index=False)
+    if shaps:                                                  # só as rodadas desta execução
+        pd.concat(shaps).to_csv(os.path.join(a.saida, "shapley.csv"), index=False)
+        pd.concat(regras).to_csv(os.path.join(a.saida, "regras_calibracao.csv"), index=False)
+        pd.concat(infos).to_csv(os.path.join(a.saida, "informacao_por_classe.csv"), index=False)
+        pd.DataFrame(confs).to_csv(os.path.join(a.saida, "conferencia.csv"), index=False)
     print(pd.concat(res).groupby(["ruido", "config"])[["acuracia", "f1_macro", "nll", "brier", "ece", "auroc_erro", "aurc"]].mean().round(3).to_string())
 
 if __name__ == "__main__":
