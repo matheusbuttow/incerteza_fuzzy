@@ -250,6 +250,42 @@ class SCBRF(nn.Module):
         Y = b.sum(-1)                                        # combinação aditiva (a normalização não muda o argmax)
         return self.log_beta.exp() * torch.log(Y + EPS)      # p_k proporcional a Y_k^beta
 
+class SCBRFClasse(nn.Module):
+    """v7: mesmas regras gaussianas (antecedentes compartilhados), mas cada regra tem um peso RW por classe:
+    'Se v(k) é A_l então classe k com peso RW_lk'. Passo 3 (juntar as regras de cada classe) com a função `agg`:
+      soma     -> combinação aditiva
+      maximo   -> regra vencedora
+      choquet  -> integral de Choquet com medida de potência m(A) = (|A|/L)^q_k, q_k aprendido por classe
+                  (q -> 0: máximo; q = 1: média; q grande: mínimo), como em Lucca et al.
+      cc       -> integral CC com a cópula mínimo e a mesma medida de potência."""
+    def __init__(self, centros, K, agg="soma", sigma=0.3):
+        super().__init__()
+        L = centros.shape[0]
+        self.agg = agg
+        self.c = nn.Parameter(centros.clone())
+        self.log_s = nn.Parameter(torch.full_like(centros, np.log(sigma)))
+        self.rw = nn.Parameter(torch.zeros(K, L))
+        self.log_beta = nn.Parameter(torch.tensor(0.0))
+        self.log_q = nn.Parameter(torch.zeros(K))                 # q = 1 no início (= média)
+
+    def medida(self, L):
+        tam = torch.arange(L, 0, -1, dtype=torch.float32) / L       # |A_(i)|/L para i = 1..L (ordem crescente de x)
+        return tam[None, :] ** self.log_q.exp()[:, None]           # (K, L)
+
+    def forward(self, V):                                          # V (N, K, n)
+        d = ((V[:, :, None, :] - self.c) / self.log_s.exp()) ** 2
+        a = torch.exp(-0.5 * d.sum(-1)) * torch.sigmoid(self.rw)[None]   # (N, K, L)
+        if self.agg == "soma":
+            Y = a.sum(-1)
+        elif self.agg == "maximo":
+            Y = a.amax(-1)
+        else:
+            x, _ = torch.sort(a, -1)                               # crescente
+            x0 = torch.cat([torch.zeros_like(x[..., :1]), x[..., :-1]], -1)
+            m = self.medida(x.shape[-1])[None]                     # (1, K, L)
+            Y = ((x - x0) * m).sum(-1) if self.agg == "choquet" else (torch.minimum(x, m) - torch.minimum(x0, m)).sum(-1)
+        return self.log_beta.exp() * torch.log(Y + EPS)
+
 def ece(prob, y, bins=15):
     conf, pred = prob.max(1), prob.argmax(1)
     e = 0.0
@@ -308,7 +344,8 @@ class Calibrador(nn.Module):
     def forward(self, G):                                      # G (N, n) em [0, 1]
         return (self.pertinencias(G) * self.w).sum((-1, -2))
 
-def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=16, epocas=300, lam=0.0, com_nll=False, i_val=None):
+def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=16, epocas=300, lam=0.0, com_nll=False, i_val=None, agg=None):
+    """agg (v7): None = SCBRF de antes; "soma"/"maximo"/"choquet"/"cc" = regras com peso por classe (SCBRFClasse)."""
     """papel_global: 'regras' (globais entram nos antecedentes) ou 'calibracao' (só no Calibrador).
     modo 'misto' (v6): Choquet só nas famílias com 3 ou mais membros, média nas outras.
     lam > 0 (v6): puxa centros e larguras das regras para o ponto de partida e os pesos do calibrador para zero
@@ -339,7 +376,8 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
     g = torch.Generator().manual_seed(seed)
     verd = V0[torch.arange(N), torch.tensor(y_fis)]
     outro = V0.reshape(-1, n)[torch.randint(N * K, (L // 2,), generator=g)]
-    fis = SCBRF(torch.cat([verd[torch.randint(N, (L - L // 2,), generator=g)], outro]))
+    centros = torch.cat([verd[torch.randint(N, (L - L // 2,), generator=g)], outro])
+    fis = SCBRF(centros) if agg is None else SCBRFClasse(centros, K, agg)
     c0, s0 = fis.c.detach().clone(), fis.log_s.detach().clone()
     cal = Calibrador(len(nomes_g)) if (papel_global == "calibracao" and nomes_g) else None
     mods = [m for m in (fis, fus, cal) if m is not None]
@@ -380,7 +418,7 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
         prob = torch.softmax(logits(fams_te), 1).numpy()
     return (prob, fus, cal, melhor) if com_nll else (prob, fus, cal)
 
-def treinar_fis_escolhido(fams_fis, y_fis, fams_te, modo, seed, papel_global, dobras=3):
+def treinar_fis_escolhido(fams_fis, y_fis, fams_te, modo, seed, papel_global, dobras=3, agg=None):
     """v6: escolhe (L, lam) de GRADE_FIS pela NLL média numa validação cruzada de `dobras` partes DENTRO da parte do FIS
     (com poucos exemplos, uma única validação de 20% escolhe por sorte); depois treina de novo com o escolhido."""
     from sklearn.model_selection import StratifiedKFold, KFold
@@ -391,11 +429,11 @@ def treinar_fis_escolhido(fams_fis, y_fis, fams_te, modo, seed, papel_global, do
     melhor = None
     for L, lam in GRADE_FIS:
         nll = np.mean([treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global, L=L, lam=lam,
-                                   com_nll=True, i_val=va)[3] for va in partes])
+                                   com_nll=True, i_val=va, agg=agg)[3] for va in partes])
         if melhor is None or nll < melhor[0]:
             melhor = (nll, L, lam)
     _, L, lam = melhor
-    return treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global, L=L, lam=lam), L, lam
+    return treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global, L=L, lam=lam, agg=agg), L, lam
 
 def aplicar_temperatura(prob, T):
     z = np.log(prob + 1e-12) / T
@@ -491,6 +529,11 @@ CONFIGS = [
     ("v6a v5 + contraste (média)",          _C + _M + _X, _G, "calibracao", "media", False),
     ("v6b + regras escolhidas (média)",     _C + _M + _X, _G, "calibracao", "media", True),
     ("v6c + Choquet nas famílias 3+",       _C + _M + _X, _G, "calibracao", "misto", True),
+    # v7: entradas e escolha de tamanho da v6b, regras com peso por classe e 4 funções no passo 3
+    ("v7 regras por classe (soma)",         _C + _M + _X, _G, "calibracao", "media", True, "soma"),
+    ("v7 regras por classe (máximo)",       _C + _M + _X, _G, "calibracao", "media", True, "maximo"),
+    ("v7 regras por classe (Choquet)",      _C + _M + _X, _G, "calibracao", "media", True, "choquet"),
+    ("v7 regras por classe (CC mín.)",      _C + _M + _X, _G, "calibracao", "media", True, "cc"),
 ]
 VERSOES = None          # prefixos das versões a rodar (None = todas); ex.: ["v1", "v5", "v6"]
 
@@ -500,7 +543,8 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
     linhas.append(dict(config="softmax da rede", **avaliar(prob_rede[i_te], y[i_te])))
     T = temperatura(prob_rede[i_fis], y[i_fis])
     linhas.append(dict(config="softmax + temperatura", **avaliar(aplicar_temperatura(prob_rede[i_te], T), y[i_te])))
-    for cfg, fc, fg, papel, modo, escolher in CONFIGS:
+    for cfg, fc, fg, papel, modo, escolher, *resto in CONFIGS:
+        agg = resto[0] if resto else None
         if VERSOES and not any(cfg.startswith(v) for v in VERSOES):
             continue
         fam = {f: todas[f] for f in fc + fg}
@@ -508,9 +552,9 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
         f_fis = montar_entradas(gl, pc, i_fis, i_fis, modo, esc, fam)
         f_te = montar_entradas(gl, pc, i_fis, i_te, modo, esc, fam)
         if escolher:
-            (prob, fus, cal), L, lam = treinar_fis_escolhido(f_fis, y[i_fis], f_te, modo, seed, papel)
+            (prob, fus, cal), L, lam = treinar_fis_escolhido(f_fis, y[i_fis], f_te, modo, seed, papel, agg=agg)
         else:
-            (prob, fus, cal), L, lam = treinar_fis(f_fis, y[i_fis], f_te, modo, seed, papel), 16, 0.0
+            (prob, fus, cal), L, lam = treinar_fis(f_fis, y[i_fis], f_te, modo, seed, papel, agg=agg), 16, 0.0
         linhas.append(dict(config=cfg, regras_L=L, lam=lam, **avaliar(prob, y[i_te])))
         if fus is not None:
             for f, ch in fus.items():
@@ -526,7 +570,7 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
                     regras.append(dict(familia=f, termo=termo, peso=w[i, t]))
     # concorrentes não fuzzy: mesmas famílias e mesmos dados limpos da v5 e, à parte, da v6 (com o contraste)
     for sufixo, fc in (("mesmas features", _C + _M), ("features da v6", _C + _M + _X)):
-        if sufixo == "features da v6" and VERSOES and not any(v.startswith("v6") for v in VERSOES):
+        if sufixo == "features da v6" and VERSOES and not any(v.startswith(("v6", "v7")) for v in VERSOES):
             continue
         fam = {f: todas[f] for f in fc + _G}
         esc = orientar_e_escolher(gl, pc, i_fis, y, yhat, fam)
