@@ -29,7 +29,8 @@ torch.set_num_threads(2)
 GLOBAIS = ["p", "curvatura", "cos_consecutivo", "alinhamento", "massa_ortogonal", "coerencia", "direcao_final",
            "esforco_tardio", "arco", "magnitude_rel_max", "suporte_contra", "TV", "D", "H_media", "A", "J", "nu", "delta"]
 POR_CLASSE = ["escore_final", "A_k", "suporte_contra_k", "coerencia_k", "reversoes_k", "TV_k", "esforco_tardio_k",
-              "inicio_k", "meio_k", "votos_k", "estabiliza_k", "subida_k"]
+              "inicio_k", "meio_k", "votos_k", "estabiliza_k", "subida_k",
+              "margem_escore_k", "margem_A_k", "margem_meio_k"]
 # Famílias depois da análise de correlação: saíram as duplicatas (cos_consecutivo = 1 - curvatura;
 # escore_final ~ A_k, rho 0,995); TV e D (rho 0,93) ficam juntas; H_media, A e J (rho 0,84-0,94) formam "confiança".
 # A oscilação por classe (reversoes_k, TV_k) saiu: era a única família que piorava o FIS.
@@ -48,6 +49,9 @@ FAMILIAS_MEIO = {"inicio_k": ["inicio_k"],                   # classe k nas prim
                  "meio_k": ["meio_k"],                       # classe k nas camadas do meio
                  "votos_k": ["votos_k", "estabiliza_k"],
                  "subida_k": ["subida_k"]}
+# v6: margem de k contra a melhor OUTRA classe (escore final, A_k e camadas do meio)
+FAMILIAS_CONTRASTE = {"contraste_k": ["margem_escore_k", "margem_A_k", "margem_meio_k"]}
+GRADE_FIS = [(L, lam) for L in (4, 8, 16) for lam in (0.0, 1.0)]   # v6: tamanho e penalização escolhidos na validação
 
 # ---------------------------------------------------------------- 1. dados
 def dividir(X, y, seed):
@@ -179,6 +183,11 @@ def metricas(P, p_rede, yhat):
         estabiliza_k=(B - final_k) / B,                         # em que fração da rede k passa a vencer até o fim (1 = nunca)
         subida_k=pc["A_k"] - Ph[:, meio, :].mean(1),            # quanto o apoio a k sobe só no fim
     )
+    # v6: contraste com as outras classes (o FIS deixa de olhar cada classe sozinha)
+    def margem(Mk):                                             # valor de k menos o maior valor entre as OUTRAS classes
+        s = np.sort(Mk, 1)
+        return Mk - np.where(Mk >= s[:, -1:], s[:, -2:-1], s[:, -1:])
+    pc.update(margem_escore_k=margem(pc["escore_final"]), margem_A_k=margem(pc["A_k"]), margem_meio_k=margem(pc["meio_k"]))
     return g, pc
 
 # ---------------------------------------------------------------- 4. análise
@@ -299,15 +308,23 @@ class Calibrador(nn.Module):
     def forward(self, G):                                      # G (N, n) em [0, 1]
         return (self.pertinencias(G) * self.w).sum((-1, -2))
 
-def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=16, epocas=300):
-    """papel_global: 'regras' (globais entram nos antecedentes) ou 'calibracao' (só no Calibrador)."""
+def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=16, epocas=300, lam=0.0, com_nll=False, i_val=None):
+    """papel_global: 'regras' (globais entram nos antecedentes) ou 'calibracao' (só no Calibrador).
+    modo 'misto' (v6): Choquet só nas famílias com 3 ou mais membros, média nas outras.
+    lam > 0 (v6): puxa centros e larguras das regras para o ponto de partida e os pesos do calibrador para zero
+    (regras largas e poucas = menos decoreba quando a parte do FIS é pequena)."""
     torch.manual_seed(seed)
-    fus = nn.ModuleDict({f: Choquet2(x.shape[-1]) for f, x in fams_fis.items()}) if modo == "choquet" else None
+    if modo == "choquet":
+        fus = nn.ModuleDict({f: Choquet2(x.shape[-1]) for f, x in fams_fis.items()})
+    elif modo == "misto":
+        fus = nn.ModuleDict({f: Choquet2(x.shape[-1]) for f, x in fams_fis.items() if x.shape[-1] >= 3}) or None
+    else:
+        fus = None
     nomes_g = [f for f in fams_fis if f in FAMILIAS_GLOBAIS]
     nomes_c = [f for f in fams_fis if f not in FAMILIAS_GLOBAIS]
 
     def fundir(fams):
-        val = {f: (fus[f](x) if modo == "choquet" else x.mean(-1)) for f, x in fams.items()}
+        val = {f: (fus[f](x) if fus is not None and f in fus else x.mean(-1)) for f, x in fams.items()}
         K = val[nomes_c[0]].shape[1]
         cls = [val[f] for f in nomes_c]
         glb = [val[f] for f in nomes_g]
@@ -323,6 +340,7 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
     verd = V0[torch.arange(N), torch.tensor(y_fis)]
     outro = V0.reshape(-1, n)[torch.randint(N * K, (L // 2,), generator=g)]
     fis = SCBRF(torch.cat([verd[torch.randint(N, (L - L // 2,), generator=g)], outro]))
+    c0, s0 = fis.c.detach().clone(), fis.log_s.detach().clone()
     cal = Calibrador(len(nomes_g)) if (papel_global == "calibracao" and nomes_g) else None
     mods = [m for m in (fis, fus, cal) if m is not None]
     opt = torch.optim.Adam([p for m in mods for p in m.parameters()], lr=0.05)
@@ -334,13 +352,22 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
 
     perm = torch.randperm(N, generator=g)                     # 20% do split do FIS escolhem a melhor época
     i_tr, i_va = perm[N // 5:], perm[:N // 5]
+    if i_val is not None:                                      # validação dada de fora (validação cruzada da v6)
+        mask = torch.zeros(N, dtype=torch.bool); mask[torch.as_tensor(i_val)] = True
+        i_tr, i_va = torch.where(~mask)[0], torch.where(mask)[0]
     sub = lambda fams, i: {f: x[i] for f, x in fams.items()}
     f_tr, f_va = sub(fams_fis, i_tr), sub(fams_fis, i_va)
     yt = torch.tensor(y_fis)
     melhor, estado = np.inf, None
+    def penalidade():
+        if lam <= 0:
+            return 0.0
+        p = ((fis.c - c0) ** 2).mean() + ((fis.log_s - s0) ** 2).mean()
+        return lam * (p + ((cal.w ** 2).mean() if cal is not None else 0.0))
+
     for ep in range(epocas):
         opt.zero_grad()
-        nn.functional.cross_entropy(logits(f_tr), yt[i_tr]).backward()
+        (nn.functional.cross_entropy(logits(f_tr), yt[i_tr]) + penalidade()).backward()
         opt.step()
         if ep % 10 == 9:
             with torch.no_grad():
@@ -351,7 +378,24 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
         m.load_state_dict(st)
     with torch.no_grad():
         prob = torch.softmax(logits(fams_te), 1).numpy()
-    return prob, fus, cal
+    return (prob, fus, cal, melhor) if com_nll else (prob, fus, cal)
+
+def treinar_fis_escolhido(fams_fis, y_fis, fams_te, modo, seed, papel_global, dobras=5):
+    """v6: escolhe (L, lam) de GRADE_FIS pela NLL média numa validação cruzada de `dobras` partes DENTRO da parte do FIS
+    (com poucos exemplos, uma única validação de 20% escolhe por sorte); depois treina de novo com o escolhido."""
+    from sklearn.model_selection import StratifiedKFold, KFold
+    cont = np.bincount(y_fis)
+    cv = (StratifiedKFold(dobras, shuffle=True, random_state=seed) if cont[cont > 0].min() >= dobras
+          else KFold(dobras, shuffle=True, random_state=seed))
+    partes = [va for _, va in cv.split(np.zeros(len(y_fis)), y_fis)]
+    melhor = None
+    for L, lam in GRADE_FIS:
+        nll = np.mean([treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global, L=L, lam=lam,
+                                   com_nll=True, i_val=va)[3] for va in partes])
+        if melhor is None or nll < melhor[0]:
+            melhor = (nll, L, lam)
+    _, L, lam = melhor
+    return treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global, L=L, lam=lam), L, lam
 
 def aplicar_temperatura(prob, T):
     z = np.log(prob + 1e-12) / T
@@ -432,32 +476,42 @@ def avaliar(prob, y):
                 ece=ece(prob, y), auroc_erro=roc_auc_score(erro, 1 - prob.max(1)) if 0 < erro.sum() < len(erro) else np.nan,
                 aurc=aurc(prob, y))
 
-# configurações comparadas: (nome, famílias por classe, famílias globais, papel das globais, fusão)
+# configurações comparadas: (nome, famílias por classe, famílias globais, papel das globais, fusão, escolher L e lam?)
 _C = list(FAMILIAS_CLASSE); _O = list(FAMILIAS_OSC); _M = list(FAMILIAS_MEIO); _G = list(FAMILIAS_GLOBAIS)
+_X = list(FAMILIAS_CONTRASTE)
 CONFIGS = [
-    ("v1 inicial (média)",         _C + _O, _G, "regras", "media"),
-    ("v1 inicial (representante)", _C + _O, _G, "regras", "representante"),
-    ("v1 inicial (Choquet)",       _C + _O, _G, "regras", "choquet"),
-    ("v2 sem oscilação_k",         _C,      _G, "regras", "media"),
-    ("v3 só A_k",                  ["suporte_k"], [], "regras", "media"),
-    ("v4 globais na calibração",   _C,      _G, "calibracao", "media"),
-    ("v5 + camadas do meio (média)",   _C + _M, _G, "calibracao", "media"),
-    ("v5 + camadas do meio (Choquet)", _C + _M, _G, "calibracao", "choquet"),
+    ("v1 inicial (média)",         _C + _O, _G, "regras", "media", False),
+    ("v1 inicial (representante)", _C + _O, _G, "regras", "representante", False),
+    ("v1 inicial (Choquet)",       _C + _O, _G, "regras", "choquet", False),
+    ("v2 sem oscilação_k",         _C,      _G, "regras", "media", False),
+    ("v3 só A_k",                  ["suporte_k"], [], "regras", "media", False),
+    ("v4 globais na calibração",   _C,      _G, "calibracao", "media", False),
+    ("v5 + camadas do meio (média)",   _C + _M, _G, "calibracao", "media", False),
+    ("v5 + camadas do meio (Choquet)", _C + _M, _G, "calibracao", "choquet", False),
+    ("v6a v5 + contraste (média)",          _C + _M + _X, _G, "calibracao", "media", False),
+    ("v6b + regras escolhidas (média)",     _C + _M + _X, _G, "calibracao", "media", True),
+    ("v6c + Choquet nas famílias 3+",       _C + _M + _X, _G, "calibracao", "misto", True),
 ]
+VERSOES = None          # prefixos das versões a rodar (None = todas); ex.: ["v1", "v5", "v6"]
 
 def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
-    todas = FAMILIAS_CLASSE | FAMILIAS_OSC | FAMILIAS_MEIO | FAMILIAS_GLOBAIS
+    todas = FAMILIAS_CLASSE | FAMILIAS_OSC | FAMILIAS_MEIO | FAMILIAS_CONTRASTE | FAMILIAS_GLOBAIS
     linhas, shap, regras = [], [], []
     linhas.append(dict(config="softmax da rede", **avaliar(prob_rede[i_te], y[i_te])))
     T = temperatura(prob_rede[i_fis], y[i_fis])
     linhas.append(dict(config="softmax + temperatura", **avaliar(aplicar_temperatura(prob_rede[i_te], T), y[i_te])))
-    for cfg, fc, fg, papel, modo in CONFIGS:
+    for cfg, fc, fg, papel, modo, escolher in CONFIGS:
+        if VERSOES and not any(cfg.startswith(v) for v in VERSOES):
+            continue
         fam = {f: todas[f] for f in fc + fg}
         esc = orientar_e_escolher(gl, pc, i_fis, y, yhat, fam)
         f_fis = montar_entradas(gl, pc, i_fis, i_fis, modo, esc, fam)
         f_te = montar_entradas(gl, pc, i_fis, i_te, modo, esc, fam)
-        prob, fus, cal = treinar_fis(f_fis, y[i_fis], f_te, modo, seed, papel)
-        linhas.append(dict(config=cfg, **avaliar(prob, y[i_te])))
+        if escolher:
+            (prob, fus, cal), L, lam = treinar_fis_escolhido(f_fis, y[i_fis], f_te, modo, seed, papel)
+        else:
+            (prob, fus, cal), L, lam = treinar_fis(f_fis, y[i_fis], f_te, modo, seed, papel), 16, 0.0
+        linhas.append(dict(config=cfg, regras_L=L, lam=lam, **avaliar(prob, y[i_te])))
         if fus is not None:
             for f, ch in fus.items():
                 phi, inter = ch.shapley()
@@ -470,16 +524,18 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
             for i, f in enumerate([f for f in fam if f in FAMILIAS_GLOBAIS]):
                 for t, termo in enumerate(("baixa", "média", "alta")):
                     regras.append(dict(familia=f, termo=termo, peso=w[i, t]))
-    # concorrentes não fuzzy: mesmas famílias e mesmos dados limpos da v5
-    fc = list(FAMILIAS_CLASSE) + list(FAMILIAS_MEIO); fg = list(FAMILIAS_GLOBAIS)
-    fam = {f: todas[f] for f in fc + fg}
-    esc = orientar_e_escolher(gl, pc, i_fis, y, yhat, fam)
-    f_fis = montar_entradas(gl, pc, i_fis, i_fis, "media", esc, fam)
-    f_te = montar_entradas(gl, pc, i_fis, i_te, "media", esc, fam)
-    linhas.append(dict(config="logística condicional (mesmas features)",
-                       **avaliar(treinar_logistica_condicional(f_fis, y[i_fis], f_te, seed), y[i_te])))
-    linhas.append(dict(config="logística multinomial (mesmas features)",
-                       **avaliar(treinar_logistica_multinomial(f_fis, y[i_fis], f_te, prob_rede.shape[1]), y[i_te])))
+    # concorrentes não fuzzy: mesmas famílias e mesmos dados limpos da v5 e, à parte, da v6 (com o contraste)
+    for sufixo, fc in (("mesmas features", _C + _M), ("features da v6", _C + _M + _X)):
+        if sufixo == "features da v6" and VERSOES and not any(v.startswith("v6") for v in VERSOES):
+            continue
+        fam = {f: todas[f] for f in fc + _G}
+        esc = orientar_e_escolher(gl, pc, i_fis, y, yhat, fam)
+        f_fis = montar_entradas(gl, pc, i_fis, i_fis, "media", esc, fam)
+        f_te = montar_entradas(gl, pc, i_fis, i_te, "media", esc, fam)
+        linhas.append(dict(config=f"logística condicional ({sufixo})",
+                           **avaliar(treinar_logistica_condicional(f_fis, y[i_fis], f_te, seed), y[i_te])))
+        linhas.append(dict(config=f"logística multinomial ({sufixo})",
+                           **avaliar(treinar_logistica_multinomial(f_fis, y[i_fis], f_te, prob_rede.shape[1]), y[i_te])))
     out = [pd.DataFrame(x).assign(dataset=nome, semente=seed) for x in (linhas, shap, regras)]
     return out
 
@@ -559,7 +615,10 @@ def main():
     ap.add_argument("--ruido", nargs="*", type=float, default=[0.0], help="frações de rótulos trocados no treino da rede (ex.: 0 0.2 0.4)")
     ap.add_argument("--sementes", nargs="*", type=int, default=list(SEMENTES))
     ap.add_argument("--saida", default="saida_cabeca_fuzzy")
+    ap.add_argument("--versoes", nargs="*", default=None, help="só as versões com estes prefixos (ex.: v1 v5 v6); padrão: todas")
     a = ap.parse_args()
+    global VERSOES
+    VERSOES = a.versoes
     os.makedirs(a.saida, exist_ok=True)
     csvs = list(a.csvs) + [baixar_pmlb(n, os.path.join(a.saida, "dados_pmlb")) for n in a.pmlb]
     res, shaps, regras, infos, confs = [], [], [], [], []
