@@ -27,7 +27,9 @@ torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 2)))
 # entradas da v9: nomes legíveis (globais e da classe prevista)
 V9_GLOBAIS = ["p", "H_media", "A", "J", "D", "TV", "curvatura", "suporte_contra", "coerencia", "esforco_tardio", "nu", "delta"]
 V9_CLASSE = ["A_k", "margem_escore_k", "meio_k", "estabiliza_k", "subida_k", "suporte_contra_k"]
-GRADE_V9 = [(L, lam) for L in (1, 4, 8) for lam in (0.0, 1.0)]
+V9_REDE = ["margem_rede", "entropia_rede"]                    # rodada 2: margem e entropia da softmax da rede
+V9_NOMES = V9_GLOBAIS + V9_CLASSE + V9_REDE
+GRADE_V9 = [(L, lam) for L in (1, 4, 8) for lam in (0.0, 1.0, 10.0)]   # rodada 2: lam puxa as regras para a logística
 
 # ---------------------------------------------------------------- 1) extrair: rede + sondas + features
 def extrair(caminho, seed, ruido, pasta):
@@ -73,7 +75,9 @@ class FISRisco(nn.Module):
     def forward(self, X):                                          # X (N, n) -> logits (N, 2): [acerto, erro]
         return self.nucleo(X[:, None, :].expand(-1, 2, -1))
 
-def treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, i_val=None, epocas=300, devolver=False):
+def treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, i_val=None, epocas=300, devolver=False, inicio=None):
+    """inicio (rodada 2, só TSK): (w, b) de uma logística; todas as regras começam com essa conclusão e a
+    penalização puxa as conclusões de volta para ela. Assim a v9 parte da logística e só se afasta se ajudar."""
     torch.manual_seed(seed)
     g = torch.Generator().manual_seed(seed)
     Xt, et, Xv_te = torch.tensor(Xtr, dtype=torch.float32), torch.tensor(etr), torch.tensor(Xte, dtype=torch.float32)
@@ -83,7 +87,13 @@ def treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, i_val=None, epocas=30
     pega = lambda idx, k: idx[torch.randint(len(idx), (k,), generator=g)] if len(idx) else torch.randint(N, (k,), generator=g)
     centros = Xt[torch.cat([pega(ie, L - L // 2), pega(ia, L // 2)])]
     fis = FISRisco(centros, modelo)
+    if modelo == "tsk" and inicio is not None:
+        with torch.no_grad():
+            fis.nucleo.theta[:, 1, :] = torch.tensor(inicio[0], dtype=torch.float32)
+            fis.nucleo.b[:, 1] = float(inicio[1])
     c0, s0 = fis.nucleo.c.detach().clone(), fis.nucleo.log_s.detach().clone()
+    th0 = fis.nucleo.theta.detach().clone() if hasattr(fis.nucleo, "theta") else None
+    b0 = fis.nucleo.b.detach().clone() if hasattr(fis.nucleo, "b") else None
     opt = torch.optim.Adam(fis.parameters(), lr=0.05)
     perm = torch.randperm(N, generator=g)
     i_tr, i_va = perm[N // 5:], perm[:N // 5]
@@ -95,7 +105,7 @@ def treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, i_val=None, epocas=30
             return 0.0
         p = ((fis.nucleo.c - c0) ** 2).mean() + ((fis.nucleo.log_s - s0) ** 2).mean()
         if hasattr(fis.nucleo, "theta"):
-            p = p + (fis.nucleo.theta ** 2).mean() + (fis.nucleo.b ** 2).mean()
+            p = p + ((fis.nucleo.theta - th0) ** 2).mean() + ((fis.nucleo.b - b0) ** 2).mean()
         return lam * p
     melhor, estado = np.inf, None
     for ep in range(epocas):
@@ -112,17 +122,31 @@ def treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, i_val=None, epocas=30
         risco = torch.softmax(fis(Xv_te), 1)[:, 1].numpy()
     return (risco, melhor, fis) if devolver else (risco, melhor)
 
+def logistica_crua(Xtr, etr, seed):
+    """Logística (C por validação cruzada) devolvida nas unidades das entradas: logit = w . x + b."""
+    esc = StandardScaler().fit(Xtr)
+    m = LogisticRegressionCV(Cs=[0.001, 0.01, 0.1, 1, 10, 100], cv=StratifiedKFold(3, shuffle=True, random_state=seed),
+                             scoring="neg_log_loss", max_iter=5000).fit(esc.transform(Xtr), etr)
+    sd = esc.scale_ + EPS
+    w = m.coef_[0] / sd
+    return w, float(m.intercept_[0] - (m.coef_[0] * esc.mean_ / sd).sum())
+
 def fis_risco_escolhido(Xtr, etr, Xte, modelo, seed, dobras=3):
     """Escolhe (L, lam) pela NLL média numa validação cruzada estratificada no conjunto limpo; treina de novo."""
     cv = StratifiedKFold(dobras, shuffle=True, random_state=seed)
     partes = [va for _, va in cv.split(np.zeros(len(etr)), etr)]
+    inicios = [None] * dobras
+    if modelo == "tsk":                                            # logística de cada dobra, sem ver a validação dela
+        inicios = [logistica_crua(np.delete(Xtr, va, 0), np.delete(etr, va), seed) for va in partes]
     melhor = None
     for L, lam in GRADE_V9:
-        nll = np.mean([treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, i_val=va)[1] for va in partes])
+        nll = np.mean([treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, i_val=va, inicio=inicios[k])[1]
+                       for k, va in enumerate(partes)])
         if melhor is None or nll < melhor[0]:
             melhor = (nll, L, lam)
     _, L, lam = melhor
-    risco, _, fis = treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, devolver=True)
+    ini = logistica_crua(Xtr, etr, seed) if modelo == "tsk" else None
+    risco, _, fis = treinar_fis_risco(Xtr, etr, Xte, modelo, L, lam, seed, devolver=True, inicio=ini)
     return risco, L, lam, fis
 
 def lr_binaria(Xtr, etr, Xte, seed):
@@ -161,7 +185,9 @@ def rodar_deteccao(arq, limpos, versoes=("tsk", "cc")):
     i_fis, i_te, seed = d["i_fis"], d["i_te"], int(d["seed"])
     nome = os.path.basename(arq).split("__")[0]
     erro = (yhat != y).astype(int)
-    F = np.stack([d[f"g_{m}"] for m in V9_GLOBAIS] + [d[f"c_{m}"] for m in V9_CLASSE], 1)
+    ps_ = np.sort(prob, 1)
+    margem_rede, entropia_rede = ps_[:, -1] - ps_[:, -2], -(prob * np.log(prob + EPS)).sum(1)
+    F = np.stack([d[f"g_{m}"] for m in V9_GLOBAIS] + [d[f"c_{m}"] for m in V9_CLASSE] + [margem_rede, entropia_rede], 1)
     Fn = ecdf_cols(F[i_fis], F)                                    # normalização com a parte do FIS (sem usar rótulos)
     sondas = P.reshape(len(y), -1)
     ps = np.sort(prob, 1)
