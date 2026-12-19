@@ -76,7 +76,7 @@ class MLP(nn.Module):
         out = self.cabeca(x)
         return (out, hs) if todas else out
 
-def treinar_rede(X, y, K, seed, epocas=100, parada=False, paciencia=10):
+def treinar_rede(X, y, K, seed, epocas=100, parada=False, paciencia=10, minimo=20):
     """parada=True: 20% do próprio treino da rede (com os MESMOS rótulos ruidosos, sem usar nenhum rótulo limpo)
     viram validação; guarda a época de menor perda nela e para após `paciencia` épocas sem melhora."""
     torch.manual_seed(seed)
@@ -102,7 +102,7 @@ def treinar_rede(X, y, K, seed, epocas=100, parada=False, paciencia=10):
                 melhor, estado, sem_melhora = perda, {k: v.clone() for k, v in rede.state_dict().items()}, 0
             else:
                 sem_melhora += 1
-                if sem_melhora >= paciencia:
+                if sem_melhora >= paciencia and _ + 1 >= minimo:   # nunca para antes de `minimo` épocas
                     break
     if parada and estado is not None:
         rede.load_state_dict(estado)
@@ -113,10 +113,19 @@ def ler_rede(rede, X):
     out, hs = rede(torch.tensor(X), todas=True)
     return torch.softmax(out, 1).numpy(), [X] + [h.numpy() for h in hs]      # camada 0 = entrada
 
+class _SondaConstante:
+    """Quando a rede responde uma classe só, a sonda não tem o que aprender: devolve sempre essa classe."""
+    def __init__(self, c):
+        self.classes_ = np.array([c])
+    def predict_proba(self, A):
+        return np.ones((len(A), 1))
+
 def treinar_sondas(camadas_ref, yhat_ref):
     sondas = []
     for A in camadas_ref:
         m, d = A.mean(0), A.std(0) + EPS
+        if len(np.unique(yhat_ref)) < 2:
+            sondas.append((m, d, _SondaConstante(yhat_ref[0]))); continue
         lr = LogisticRegression(C=0.1, class_weight="balanced", max_iter=3000).fit((A - m) / d, yhat_ref)
         sondas.append((m, d, lr))
     return sondas
