@@ -76,17 +76,36 @@ class MLP(nn.Module):
         out = self.cabeca(x)
         return (out, hs) if todas else out
 
-def treinar_rede(X, y, K, seed, epocas=100):
+def treinar_rede(X, y, K, seed, epocas=100, parada=False, paciencia=10):
+    """parada=True: 20% do próprio treino da rede (com os MESMOS rótulos ruidosos, sem usar nenhum rótulo limpo)
+    viram validação; guarda a época de menor perda nela e para após `paciencia` épocas sem melhora."""
     torch.manual_seed(seed)
     rede = MLP(X.shape[1], K)
     opt = torch.optim.Adam(rede.parameters(), lr=1e-3, weight_decay=1e-4)
-    Xt, yt = torch.tensor(X), torch.tensor(y)
+    i_tr = np.arange(len(y))
+    if parada:
+        i_tr, i_va = train_test_split(i_tr, test_size=0.2, random_state=seed)
+        Xv, yv = torch.tensor(X[i_va]), torch.tensor(y[i_va])
+    Xt, yt = torch.tensor(X[i_tr]), torch.tensor(y[i_tr])
     g = torch.Generator().manual_seed(seed)
+    melhor, estado, sem_melhora = np.inf, None, 0
     for _ in range(epocas):
+        rede.train()
         for idx in torch.randperm(len(yt), generator=g).split(128):
             opt.zero_grad()
             nn.functional.cross_entropy(rede(Xt[idx]), yt[idx]).backward()
             opt.step()
+        if parada:
+            with torch.no_grad():
+                perda = nn.functional.cross_entropy(rede(Xv), yv).item()
+            if perda < melhor:
+                melhor, estado, sem_melhora = perda, {k: v.clone() for k, v in rede.state_dict().items()}, 0
+            else:
+                sem_melhora += 1
+                if sem_melhora >= paciencia:
+                    break
+    if parada and estado is not None:
+        rede.load_state_dict(estado)
     return rede.eval()
 
 @torch.no_grad()
@@ -487,6 +506,35 @@ def treinar_logistica_condicional(fams_fis, y_fis, fams_te, seed, epocas=300):
             t.copy_(e)
         return torch.softmax(logits(fams_te), 1).numpy()
 
+def lr_cv(X_fis, y_fis, X_te, K, seed, dobras=3):
+    """Regressão logística multinomial com C escolhido por validação cruzada (NLL) na parte do FIS, atributos padronizados."""
+    from sklearn.linear_model import LogisticRegressionCV
+    from sklearn.model_selection import StratifiedKFold, KFold
+    cont = np.bincount(y_fis)
+    cv = (StratifiedKFold(dobras, shuffle=True, random_state=seed) if cont[cont > 0].min() >= dobras
+          else KFold(dobras, shuffle=True, random_state=seed))
+    esc = StandardScaler().fit(X_fis)
+    lr = LogisticRegressionCV(Cs=[0.001, 0.01, 0.1, 1, 10, 100], cv=cv, scoring="neg_log_loss", max_iter=5000)
+    lr.fit(esc.transform(X_fis), y_fis)
+    prob = np.zeros((len(X_te), K))
+    prob[:, lr.classes_] = lr.predict_proba(esc.transform(X_te))
+    return prob
+
+def mlp_limpos(X_fis, y_fis, X_te, K, seed):
+    """MLP pequena treinada do zero SÓ com os rótulos limpos da parte do FIS (sem a rede ruidosa)."""
+    from sklearn.neural_network import MLPClassifier
+    esc = StandardScaler().fit(X_fis)
+    m = MLPClassifier(hidden_layer_sizes=(64, 64), alpha=1e-3, max_iter=1000, early_stopping=len(y_fis) >= 50,
+                      validation_fraction=0.2, n_iter_no_change=20, random_state=seed).fit(esc.transform(X_fis), y_fis)
+    prob = np.zeros((len(X_te), K))
+    prob[:, m.classes_] = m.predict_proba(esc.transform(X_te))
+    return prob
+
+def matriz_features(fams):
+    cols = [x.mean(-1) for f, x in fams.items() if f not in FAMILIAS_GLOBAIS]
+    glob = [x.mean(-1)[:, None] for f, x in fams.items() if f in FAMILIAS_GLOBAIS]
+    return torch.cat([c.reshape(c.shape[0], -1) for c in cols] + glob, 1).numpy()
+
 def treinar_logistica_multinomial(fams_fis, y_fis, fams_te, K):
     """Concorrente comum: regressão logística multinomial (scikit-learn) com todas as features lado a lado."""
     def matriz(fams):
@@ -535,9 +583,10 @@ CONFIGS = [
     ("v7 regras por classe (Choquet)",      _C + _M + _X, _G, "calibracao", "media", True, "choquet"),
     ("v7 regras por classe (CC mín.)",      _C + _M + _X, _G, "calibracao", "media", True, "cc"),
 ]
+PARADA = False          # rede com parada antecipada (--parada_antecipada)
 VERSOES = None          # prefixos das versões a rodar (None = todas); ex.: ["v1", "v5", "v6"]
 
-def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
+def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome="", X=None, Hpen=None):
     todas = FAMILIAS_CLASSE | FAMILIAS_OSC | FAMILIAS_MEIO | FAMILIAS_CONTRASTE | FAMILIAS_GLOBAIS
     linhas, shap, regras = [], [], []
     linhas.append(dict(config="softmax da rede", **avaliar(prob_rede[i_te], y[i_te])))
@@ -570,8 +619,6 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
                     regras.append(dict(familia=f, termo=termo, peso=w[i, t]))
     # concorrentes não fuzzy: mesmas famílias e mesmos dados limpos da v5 e, à parte, da v6 (com o contraste)
     for sufixo, fc in (("mesmas features", _C + _M), ("features da v6", _C + _M + _X)):
-        if sufixo == "features da v6" and VERSOES and not any(v.startswith(("v6", "v7")) for v in VERSOES):
-            continue
         fam = {f: todas[f] for f in fc + _G}
         esc = orientar_e_escolher(gl, pc, i_fis, y, yhat, fam)
         f_fis = montar_entradas(gl, pc, i_fis, i_fis, "media", esc, fam)
@@ -580,6 +627,16 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome=""):
                            **avaliar(treinar_logistica_condicional(f_fis, y[i_fis], f_te, seed), y[i_te])))
         linhas.append(dict(config=f"logística multinomial ({sufixo})",
                            **avaliar(treinar_logistica_multinomial(f_fis, y[i_fis], f_te, prob_rede.shape[1]), y[i_te])))
+        if sufixo == "features da v6":                         # mesma logística, mas com C escolhido por validação (ajuste justo)
+            linhas.append(dict(config="logística multinomial (features da v6, C por validação)",
+                               **avaliar(lr_cv(matriz_features(f_fis), y[i_fis], matriz_features(f_te), prob_rede.shape[1], seed), y[i_te])))
+    # concorrentes que usam os rótulos limpos da parte do FIS SEM ler o interior da rede
+    K = prob_rede.shape[1]
+    if X is not None:
+        linhas.append(dict(config="LR nos atributos originais (só limpos)", **avaliar(lr_cv(X[i_fis], y[i_fis], X[i_te], K, seed), y[i_te])))
+        linhas.append(dict(config="MLP só nos limpos", **avaliar(mlp_limpos(X[i_fis], y[i_fis], X[i_te], K, seed), y[i_te])))
+    if Hpen is not None:
+        linhas.append(dict(config="última camada retreinada (só limpos)", **avaliar(lr_cv(Hpen[i_fis], y[i_fis], Hpen[i_te], K, seed), y[i_te])))
     out = [pd.DataFrame(x).assign(dataset=nome, semente=seed) for x in (linhas, shap, regras)]
     return out
 
@@ -598,7 +655,7 @@ def rodar_uma(X, y, seed, nome="", ruido=0.0):
     K = int(y.max()) + 1
     X, i_rede, i_fis, i_te = dividir(X, y, seed)
     y_rede = com_ruido(y, i_rede, ruido, K, seed)
-    rede = treinar_rede(X[i_rede], y_rede[i_rede], K, seed)
+    rede = treinar_rede(X[i_rede], y_rede[i_rede], K, seed, parada=PARADA)
     prob_rede, camadas = ler_rede(rede, X)
     yhat = prob_rede.argmax(1)
     i_ref = i_rede[:5000]
@@ -630,7 +687,7 @@ def rodar_uma(X, y, seed, nome="", ruido=0.0):
         info.append(dict(metrica=m, auroc=au, auroc_alem=au_alem))
     info = pd.DataFrame(info).assign(dataset=nome, semente=seed)
 
-    res, shap, regras = rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome)
+    res, shap, regras = rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome, X=X, Hpen=Hpen)
     conf = dict(acuracia_rede=(yhat[i_te] == y[i_te]).mean(), concordancia_sonda_final=(P[i_te, -1].argmax(1) == yhat[i_te]).mean(),
                 ruido_real=(y_rede[i_rede] != y[i_rede]).mean())
     return dict(tab=tab, corr_k=corr_k, info=info, res=res, shap=shap, regras=regras, conf=conf)
@@ -660,9 +717,10 @@ def main():
     ap.add_argument("--sementes", nargs="*", type=int, default=list(SEMENTES))
     ap.add_argument("--saida", default="saida_cabeca_fuzzy")
     ap.add_argument("--versoes", nargs="*", default=None, help="só as versões com estes prefixos (ex.: v1 v5 v6); padrão: todas")
+    ap.add_argument("--parada_antecipada", action="store_true", help="rede com parada antecipada numa validação de rótulos ruidosos")
     a = ap.parse_args()
-    global VERSOES
-    VERSOES = a.versoes
+    global VERSOES, PARADA
+    VERSOES, PARADA = a.versoes, a.parada_antecipada
     os.makedirs(a.saida, exist_ok=True)
     csvs = list(a.csvs) + [baixar_pmlb(n, os.path.join(a.saida, "dados_pmlb")) for n in a.pmlb]
     res, shaps, regras, infos, confs = [], [], [], [], []
