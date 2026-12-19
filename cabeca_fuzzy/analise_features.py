@@ -649,6 +649,14 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome="", X=None, Hp
     out = [pd.DataFrame(x).assign(dataset=nome, semente=seed) for x in (linhas, shap, regras)]
     return out
 
+def subamostrar(y, idx, n, seed):
+    """Conjunto limpo menor: até n exemplos por classe, sorteados de idx (n=None: todos)."""
+    if n is None:
+        return idx
+    rng = np.random.default_rng(seed + 777)
+    partes = [rng.choice(idx[y[idx] == c], min(n, int((y[idx] == c).sum())), replace=False) for c in np.unique(y[idx])]
+    return np.sort(np.concatenate(partes))
+
 def com_ruido(y, idx, taxa, K, seed):
     """Troca a classe de uma fração `taxa` dos rótulos em idx por outra classe sorteada (ruído simétrico)."""
     yr = y.copy()
@@ -659,7 +667,7 @@ def com_ruido(y, idx, taxa, K, seed):
     yr[trocar] = (y[trocar] + rng.integers(1, K, size=len(trocar))) % K
     return yr
 
-def rodar_uma(X, y, seed, nome="", ruido=0.0):
+def rodar_uma(X, y, seed, nome="", ruido=0.0, limpos=None):
     """ruido: fração de rótulos trocados SÓ no treino da rede; as partes do FIS e de teste ficam limpas."""
     K = int(y.max()) + 1
     X, i_rede, i_fis, i_te = dividir(X, y, seed)
@@ -696,7 +704,17 @@ def rodar_uma(X, y, seed, nome="", ruido=0.0):
         info.append(dict(metrica=m, auroc=au, auroc_alem=au_alem))
     info = pd.DataFrame(info).assign(dataset=nome, semente=seed)
 
-    res, shap, regras = rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome, X=X, Hpen=Hpen)
+    if limpos is None:
+        res, shap, regras = rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome, X=X, Hpen=Hpen)
+    else:                                                      # curva do tamanho do conjunto limpo: a MESMA rede para todos
+        res, shap, regras = [], [], []
+        for n in limpos:
+            i_sub = subamostrar(y, i_fis, n, seed)
+            r_, s_, g_ = rodar_fis(gl, pc, y, yhat, prob_rede, i_sub, i_te, seed, nome, X=X, Hpen=Hpen)
+            rot = "todos" if n is None else str(n)
+            res.append(r_.assign(limpos_por_classe=rot, n_limpos=len(i_sub)))
+            shap.append(s_.assign(limpos_por_classe=rot)); regras.append(g_.assign(limpos_por_classe=rot))
+        res, shap, regras = pd.concat(res), pd.concat(shap), pd.concat(regras)
     conf = dict(acuracia_rede=(yhat[i_te] == y[i_te]).mean(), concordancia_sonda_final=(P[i_te, -1].argmax(1) == yhat[i_te]).mean(),
                 ruido_real=(y_rede[i_rede] != y[i_rede]).mean())
     return dict(tab=tab, corr_k=corr_k, info=info, res=res, shap=shap, regras=regras, conf=conf)
@@ -727,11 +745,14 @@ def main():
     ap.add_argument("--saida", default="saida_cabeca_fuzzy")
     ap.add_argument("--versoes", nargs="*", default=None, help="só as versões com estes prefixos (ex.: v1 v5 v6); padrão: todas")
     ap.add_argument("--parada_antecipada", action="store_true", help="rede com parada antecipada numa validação de rótulos ruidosos")
+    ap.add_argument("--limpos", nargs="*", default=None,
+                    help="curva do conjunto limpo: exemplos limpos por classe na parte do FIS (ex.: 5 10 25 50 todos)")
     a = ap.parse_args()
     global VERSOES, PARADA
     VERSOES, PARADA = a.versoes, a.parada_antecipada
     os.makedirs(a.saida, exist_ok=True)
     csvs = list(a.csvs) + [baixar_pmlb(n, os.path.join(a.saida, "dados_pmlb")) for n in a.pmlb]
+    limpos = None if a.limpos is None else [None if v == "todos" else int(v) for v in a.limpos]
     res, shaps, regras, infos, confs = [], [], [], [], []
     arq = os.path.join(a.saida, "resultados.csv")
     feitas = set()
@@ -746,7 +767,7 @@ def main():
             for s in a.sementes:
                 if (round(taxa, 4), nome, s) in feitas:
                     continue
-                t0 = time.time(); r = rodar_uma(X, y, s, nome, ruido=taxa)
+                t0 = time.time(); r = rodar_uma(X, y, s, nome, ruido=taxa, limpos=limpos)
                 res.append(r["res"].assign(ruido=taxa)); shaps.append(r["shap"].assign(ruido=taxa))
                 regras.append(r["regras"].assign(ruido=taxa)); infos.append(r["info"].assign(ruido=taxa))
                 confs.append(dict(dataset=nome, semente=s, ruido=taxa, **r["conf"]))
