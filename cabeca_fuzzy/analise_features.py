@@ -52,6 +52,7 @@ FAMILIAS_MEIO = {"inicio_k": ["inicio_k"],                   # classe k nas prim
 # v6: margem de k contra a melhor OUTRA classe (escore final, A_k e camadas do meio)
 FAMILIAS_CONTRASTE = {"contraste_k": ["margem_escore_k", "margem_A_k", "margem_meio_k"]}
 GRADE_FIS = [(L, lam) for L in (4, 8, 16) for lam in (0.0, 1.0)]   # v6: tamanho e penalização escolhidos na validação
+GRADE_TSK = [(L, lam) for L in (1, 4, 8) for lam in (0.0, 1.0)]    # v8: com L = 1 o TSK vira uma logística por classe
 
 # ---------------------------------------------------------------- 1. dados
 def dividir(X, y, seed):
@@ -314,6 +315,24 @@ class SCBRFClasse(nn.Module):
             Y = ((x - x0) * m).sum(-1) if self.agg == "choquet" else (torch.minimum(x, m) - torch.minimum(x0, m)).sum(-1)
         return self.log_beta.exp() * torch.log(Y + EPS)
 
+class TSKClasse(nn.Module):
+    """v8: TSK de primeira ordem com consequente por classe.
+    'Se v(k) é A_l então logit_k = theta_lk . v(k) + b_lk'; saída = média das conclusões ponderada pelo disparo
+    normalizado das regras. Com L = 1 regra, é uma logística com pesos próprios para cada classe."""
+    def __init__(self, centros, K, sigma=0.3):
+        super().__init__()
+        L, n = centros.shape
+        self.c = nn.Parameter(centros.clone())
+        self.log_s = nn.Parameter(torch.full_like(centros, np.log(sigma)))
+        self.theta = nn.Parameter(torch.zeros(L, K, n))
+        self.b = nn.Parameter(torch.zeros(L, K))
+
+    def forward(self, V):                                          # V (N, K, n) -> logits (N, K)
+        d = ((V[:, :, None, :] - self.c) / self.log_s.exp()) ** 2
+        w = torch.softmax(-0.5 * d.sum(-1), -1)                    # disparo normalizado (N, K, L)
+        y = torch.einsum("nkd,lkd->nkl", V, self.theta) + self.b.T[None]
+        return (w * y).sum(-1)
+
 def ece(prob, y, bins=15):
     conf, pred = prob.max(1), prob.argmax(1)
     e = 0.0
@@ -405,7 +424,7 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
     verd = V0[torch.arange(N), torch.tensor(y_fis)]
     outro = V0.reshape(-1, n)[torch.randint(N * K, (L // 2,), generator=g)]
     centros = torch.cat([verd[torch.randint(N, (L - L // 2,), generator=g)], outro])
-    fis = SCBRF(centros) if agg is None else SCBRFClasse(centros, K, agg)
+    fis = SCBRF(centros) if agg is None else (TSKClasse(centros, K) if agg == "tsk" else SCBRFClasse(centros, K, agg))
     c0, s0 = fis.c.detach().clone(), fis.log_s.detach().clone()
     cal = Calibrador(len(nomes_g)) if (papel_global == "calibracao" and nomes_g) else None
     mods = [m for m in (fis, fus, cal) if m is not None]
@@ -429,6 +448,8 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
         if lam <= 0:
             return 0.0
         p = ((fis.c - c0) ** 2).mean() + ((fis.log_s - s0) ** 2).mean()
+        if hasattr(fis, "theta"):                            # TSK: também encolhe os consequentes
+            p = p + (fis.theta ** 2).mean() + (fis.b ** 2).mean()
         return lam * (p + ((cal.w ** 2).mean() if cal is not None else 0.0))
 
     for ep in range(epocas):
@@ -447,6 +468,7 @@ def treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global="regras", L=1
     return (prob, fus, cal, melhor) if com_nll else (prob, fus, cal)
 
 def treinar_fis_escolhido(fams_fis, y_fis, fams_te, modo, seed, papel_global, dobras=3, agg=None):
+    grade = GRADE_TSK if agg == "tsk" else GRADE_FIS
     """v6: escolhe (L, lam) de GRADE_FIS pela NLL média numa validação cruzada de `dobras` partes DENTRO da parte do FIS
     (com poucos exemplos, uma única validação de 20% escolhe por sorte); depois treina de novo com o escolhido."""
     from sklearn.model_selection import StratifiedKFold, KFold
@@ -455,7 +477,7 @@ def treinar_fis_escolhido(fams_fis, y_fis, fams_te, modo, seed, papel_global, do
           else KFold(dobras, shuffle=True, random_state=seed))
     partes = [va for _, va in cv.split(np.zeros(len(y_fis)), y_fis)]
     melhor = None
-    for L, lam in GRADE_FIS:
+    for L, lam in grade:
         nll = np.mean([treinar_fis(fams_fis, y_fis, fams_te, modo, seed, papel_global, L=L, lam=lam,
                                    com_nll=True, i_val=va, agg=agg)[3] for va in partes])
         if melhor is None or nll < melhor[0]:
@@ -591,8 +613,10 @@ CONFIGS = [
     ("v7 regras por classe (máximo)",       _C + _M + _X, _G, "calibracao", "media", True, "maximo"),
     ("v7 regras por classe (Choquet)",      _C + _M + _X, _G, "calibracao", "media", True, "choquet"),
     ("v7 regras por classe (CC mín.)",      _C + _M + _X, _G, "calibracao", "media", True, "cc"),
+    ("v8 TSK 1a ordem (consequente por classe)", _C + _M + _X, _G, "calibracao", "media", True, "tsk"),
 ]
 PARADA = False          # rede com parada antecipada (--parada_antecipada)
+COMBINAR = False        # ideia 1: v7 CC junto com a rede (--combinar)
 VERSOES = None          # prefixos das versões a rodar (None = todas); ex.: ["v1", "v5", "v6"]
 
 def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome="", X=None, Hpen=None):
@@ -639,6 +663,8 @@ def rodar_fis(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, nome="", X=None, Hp
         if sufixo == "features da v6":                         # mesma logística, mas com C escolhido por validação (ajuste justo)
             linhas.append(dict(config="logística multinomial (features da v6, C por validação)",
                                **avaliar(lr_cv(matriz_features(f_fis), y[i_fis], matriz_features(f_te), prob_rede.shape[1], seed), y[i_te])))
+    if COMBINAR and Hpen is not None:
+        linhas += combinar_v7_com_rede(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, Hpen, todas)
     # concorrentes que usam os rótulos limpos da parte do FIS SEM ler o interior da rede
     K = prob_rede.shape[1]
     if X is not None:
@@ -656,6 +682,43 @@ def subamostrar(y, idx, n, seed):
     rng = np.random.default_rng(seed + 777)
     partes = [rng.choice(idx[y[idx] == c], min(n, int((y[idx] == c).sum())), replace=False) for c in np.unique(y[idx])]
     return np.sort(np.concatenate(partes))
+
+def combinar_v7_com_rede(gl, pc, y, yhat, prob_rede, i_fis, i_te, seed, Hpen, todas, dobras=3):
+    """Ideia 1: a v7 CC entra JUNTO com a rede na softmax.
+    As notas da v7 usadas para treinar a junção vêm de validação cruzada (cada exemplo limpo recebe a nota de uma v7
+    que não o viu); no teste usa-se a v7 treinada com todos os limpos."""
+    from sklearn.model_selection import StratifiedKFold, KFold
+    from scipy.optimize import minimize
+    K = prob_rede.shape[1]
+    fam = {f: todas[f] for f in _C + _M + _X + _G}
+    esc = orientar_e_escolher(gl, pc, i_fis, y, yhat, fam)
+    f_fis = montar_entradas(gl, pc, i_fis, i_fis, "media", esc, fam)
+    f_te = montar_entradas(gl, pc, i_fis, i_te, "media", esc, fam)
+    yf = y[i_fis]
+    (p_te, _, _), L, lam = treinar_fis_escolhido(f_fis, yf, f_te, "media", seed, "calibracao", agg="cc")
+    cont = np.bincount(yf)
+    cv = (StratifiedKFold(dobras, shuffle=True, random_state=seed + 1) if cont[cont > 0].min() >= dobras
+          else KFold(dobras, shuffle=True, random_state=seed + 1))
+    p_oof = np.zeros((len(yf), K))
+    sub = lambda fams, i: {f: x[i] for f, x in fams.items()}
+    for tr, va in cv.split(np.zeros(len(yf)), yf):
+        p_oof[va] = treinar_fis(sub(f_fis, tr), yf[tr], sub(f_fis, va), "media", seed, "calibracao", L=L, lam=lam, agg="cc")[0]
+    lv_oof, lv_te = np.log(p_oof + EPS), np.log(p_te + EPS)
+    lr_fis, lr_te = np.log(prob_rede[i_fis] + EPS), np.log(prob_rede[i_te] + EPS)
+    linhas = [dict(config="v7 regras por classe (CC mín.)", regras_L=L, lam=lam, **avaliar(p_te, y[i_te]))]
+    # 1b: logit final = alfa * logit da rede + beta * logit da v7 (só dois números aprendidos, ambos >= 0)
+    def nll(t):
+        z = np.exp(t[0]) * lr_fis + np.exp(t[1]) * lv_oof
+        z -= z.max(1, keepdims=True)
+        return -(z[np.arange(len(yf)), yf] - np.log(np.exp(z).sum(1))).mean()
+    t = minimize(nll, np.zeros(2), method="L-BFGS-B", bounds=[(-6, 4), (-6, 4)]).x
+    z = np.exp(t[0]) * lr_te + np.exp(t[1]) * lv_te
+    p = np.exp(z - z.max(1, keepdims=True)); p /= p.sum(1, keepdims=True)
+    linhas.append(dict(config="rede + v7 CC (alfa, beta)", alfa=float(np.exp(t[0])), beta=float(np.exp(t[1])), **avaliar(p, y[i_te])))
+    # 1a: última camada retreinada com a penúltima camada E as notas da v7 como entradas
+    linhas.append(dict(config="última camada + v7 CC (só limpos)",
+                       **avaliar(lr_cv(np.hstack([Hpen[i_fis], lv_oof]), yf, np.hstack([Hpen[i_te], lv_te]), K, seed), y[i_te])))
+    return linhas
 
 def com_ruido(y, idx, taxa, K, seed):
     """Troca a classe de uma fração `taxa` dos rótulos em idx por outra classe sorteada (ruído simétrico)."""
@@ -745,11 +808,12 @@ def main():
     ap.add_argument("--saida", default="saida_cabeca_fuzzy")
     ap.add_argument("--versoes", nargs="*", default=None, help="só as versões com estes prefixos (ex.: v1 v5 v6); padrão: todas")
     ap.add_argument("--parada_antecipada", action="store_true", help="rede com parada antecipada numa validação de rótulos ruidosos")
+    ap.add_argument("--combinar", action="store_true", help="ideia 1: v7 CC junto com a rede na softmax (alfa, beta) e na última camada")
     ap.add_argument("--limpos", nargs="*", default=None,
                     help="curva do conjunto limpo: exemplos limpos por classe na parte do FIS (ex.: 5 10 25 50 todos)")
     a = ap.parse_args()
-    global VERSOES, PARADA
-    VERSOES, PARADA = a.versoes, a.parada_antecipada
+    global VERSOES, PARADA, COMBINAR
+    VERSOES, PARADA, COMBINAR = a.versoes, a.parada_antecipada, a.combinar
     os.makedirs(a.saida, exist_ok=True)
     csvs = list(a.csvs) + [baixar_pmlb(n, os.path.join(a.saida, "dados_pmlb")) for n in a.pmlb]
     limpos = None if a.limpos is None else [None if v == "todos" else int(v) for v in a.limpos]
