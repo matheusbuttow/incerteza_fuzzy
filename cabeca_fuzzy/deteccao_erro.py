@@ -6,7 +6,13 @@ de rótulos limpos). Duas etapas, para poder ajustar os detectores sem retreinar
     # 1) treina a rede (rótulos ruidosos, parada antecipada) e guarda sondas e features
     python deteccao_erro.py extrair dados/*.csv --ruido 0 0.2 0.4 --sementes 42 7 2026 1 2 --cache cache_v9
     # 2) treina os detectores a partir do que foi guardado
-    python deteccao_erro.py detectar cache_v9 --limpos 50 todos --saida resultados_v9
+    python deteccao_erro.py detectar cache_v9 --saida resultados_v9
+    # 3) estatística com o dataset como unidade (por nível de ruído), separando os datasets de ajuste
+    python deteccao_erro.py analisar resultados_v9/resultados*.csv --saida analise_v9
+
+Rodada 3: a rede tem dropout 0,1 e o cache guarda também ensemble (4 redes extras), MC dropout (20 passadas) e X,
+para os concorrentes ensemble, MC dropout, Trust Score, REL-U e ConfidNet. Para rodar em paralelo, use --parte 1/2 e
+--parte 2/2 em dois terminais (extrair e detectar).
 
 Reaproveita de analise_features.py: dividir, com_ruido, treinar_rede, ler_rede, treinar_sondas, aplicar_sondas,
 metricas, familiaridade, subamostrar, SCBRFClasse e TSKClasse.
@@ -32,7 +38,22 @@ V9_NOMES = V9_GLOBAIS + V9_CLASSE + V9_REDE
 GRADE_V9 = [(L, lam) for L in (1, 4, 8) for lam in (0.0, 1.0, 10.0)]   # rodada 2: lam puxa as regras para a logística
 
 # ---------------------------------------------------------------- 1) extrair: rede + sondas + features
-def extrair(caminho, seed, ruido, pasta):
+@torch.no_grad()
+def passadas_mc(rede, X, T, seed):
+    """MC dropout: T passadas com só as camadas de Dropout ligadas; devolve a média das probabilidades (N, K)."""
+    torch.manual_seed(seed)
+    for m in rede.modules():
+        if isinstance(m, nn.Dropout):
+            m.train()
+    Xt = torch.tensor(X)
+    media = sum(torch.softmax(rede(Xt), 1) for _ in range(T)) / T
+    rede.eval()
+    return media.numpy()
+
+def extrair(caminho, seed, ruido, pasta, dropout=0.1, n_ens=4, n_mc=20):
+    """Rede base (rótulos ruidosos, parada antecipada, dropout) + sondas + features da v9. Para os concorrentes guarda
+    também: as probabilidades de n_ens redes extras (mesmos rótulos, outras sementes), a média de n_mc passadas de
+    MC dropout da rede base e os atributos X padronizados (Trust Score)."""
     nome = os.path.splitext(os.path.basename(caminho))[0]
     arq = os.path.join(pasta, f"{nome}__s{seed}__r{int(round(ruido * 100))}.npz")
     if os.path.exists(arq):
@@ -41,8 +62,11 @@ def extrair(caminho, seed, ruido, pasta):
     K = int(y.max()) + 1
     X, i_rede, i_fis, i_te = af.dividir(X, y, seed)
     y_rede = af.com_ruido(y, i_rede, ruido, K, seed)
-    rede = af.treinar_rede(X[i_rede], y_rede[i_rede], K, seed, parada=True)
+    rede = af.treinar_rede(X[i_rede], y_rede[i_rede], K, seed, parada=True, dropout=dropout)
     prob, camadas = af.ler_rede(rede, X)
+    prob_ens = np.stack([af.ler_rede(af.treinar_rede(X[i_rede], y_rede[i_rede], K, seed + 1000 * (j + 1), parada=True,
+                                                     dropout=dropout), X)[0] for j in range(n_ens)]) if n_ens else np.zeros((0,) + prob.shape)
+    prob_mc = passadas_mc(rede, X, n_mc, seed) if (dropout > 0 and n_mc) else prob
     yhat = prob.argmax(1)
     i_ref = i_rede[:5000]
     sondas = af.treinar_sondas([A[i_ref] for A in camadas], yhat[i_ref])
@@ -54,7 +78,8 @@ def extrair(caminho, seed, ruido, pasta):
     gl["nu"], gl["delta"] = nu, dist / (np.median(dref) + EPS)
     na = lambda M: M[np.arange(len(yhat)), yhat]                  # valor da métrica por classe na classe prevista
     np.savez_compressed(arq, y=y, yhat=yhat, prob=prob, P=P.astype(np.float32), Hpen=Hpen.astype(np.float32),
-                        i_fis=i_fis, i_te=i_te, K=K, ruido=ruido, seed=seed,
+                        i_fis=i_fis, i_te=i_te, K=K, ruido=ruido, seed=seed, X=X.astype(np.float32),
+                        prob_ens=prob_ens.astype(np.float32), prob_mc=prob_mc.astype(np.float32), dropout=dropout,
                         **{f"g_{m}": gl[m] for m in V9_GLOBAIS}, **{f"c_{m}": na(pc[m]) for m in V9_CLASSE})
     return arq
 
@@ -159,6 +184,104 @@ def gbm_binaria(Xtr, etr, Xte, seed):
     m = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.05, early_stopping=len(etr) >= 100, random_state=seed)
     return m.fit(Xtr, etr).predict_proba(Xte)[:, 1]
 
+# ---------------------------------------------------------------- concorrentes da literatura (rodada 3)
+def _matriz_relu(P, e, lam):
+    """REL-U (Dadalto et al., ICLR 2024): D_ij = ReLU(lam E_erro[p_i p_j] - (1 - lam) E_acerto[p_i p_j]), diagonal zero,
+    escalada para Tr(D D^T) = K. Risco = p D p^T (maior = mais provável que a rede errou)."""
+    Pe, Pa = P[e == 1], P[e == 0]
+    D = np.maximum(lam * (Pe.T @ Pe) / len(Pe) - (1 - lam) * (Pa.T @ Pa) / len(Pa), 0.0)
+    np.fill_diagonal(D, 0.0)
+    norma = np.sqrt((D * D).sum())
+    return D * np.sqrt(len(D)) / norma if norma > 0 else D
+
+def rel_u(Ptr, etr, Pte, seed, grade=(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9), dobras=3):
+    """lam escolhido pelo AUROC médio numa validação cruzada estratificada no conjunto limpo (sem temperatura nem
+    perturbação da entrada: o cenário 'caixa-preta' do artigo)."""
+    risco = lambda D, P: np.einsum("ni,ij,nj->n", P, D, P)
+    cv = StratifiedKFold(dobras, shuffle=True, random_state=seed)
+    melhor = (-1.0, 0.5)
+    for lam in grade:
+        aucs = []
+        for tr, va in cv.split(Ptr, etr):
+            if 0 < etr[tr].sum() < len(tr) and 0 < etr[va].sum() < len(va):
+                aucs.append(roc_auc_score(etr[va], risco(_matriz_relu(Ptr[tr], etr[tr], lam), Ptr[va])))
+        if aucs and np.mean(aucs) > melhor[0]:
+            melhor = (np.mean(aucs), lam)
+    return risco(_matriz_relu(Ptr, etr, melhor[1]), Pte)
+
+def trust_score(Xc, yc, Xte, yhat_te, K, k=10, alfa=0.1):
+    """Trust Score (Jiang et al., NeurIPS 2018) com o conjunto limpo: cada classe vira seu conjunto de alta densidade
+    (tira a fração alfa de pontos com maior raio de k vizinhos, se a classe tiver 20 ou mais); risco = distância à
+    classe prevista / distância à classe mais próxima entre as outras (o inverso do trust score)."""
+    from sklearn.neighbors import NearestNeighbors
+    dist = np.full((len(Xte), K), np.inf)
+    for c in range(K):
+        A = Xc[yc == c]
+        if len(A) == 0:
+            continue
+        if alfa > 0 and len(A) >= 20:
+            kk = min(k, len(A) - 1)
+            raio = NearestNeighbors(n_neighbors=kk + 1).fit(A).kneighbors(A)[0][:, -1]
+            A = A[raio <= np.quantile(raio, 1 - alfa)]
+        dist[:, c] = NearestNeighbors(n_neighbors=1).fit(A).kneighbors(Xte)[0][:, 0]
+    ar = np.arange(len(Xte))
+    d_prev = dist[ar, yhat_te]
+    outras = dist.copy(); outras[ar, yhat_te] = np.inf
+    d_outra = outras.min(1)
+    return np.where(np.isfinite(d_prev), d_prev / (d_outra + EPS), 1e6)
+
+def confidnet(Htr, tcp_tr, Hte, seed, epocas=400):
+    """ConfidNet (Corbière et al., NeurIPS 2019) em versão pequena: MLP sobre a penúltima camada prevendo a
+    probabilidade que a rede dá à classe verdadeira (TCP), com perda quadrática; aprende no conjunto limpo, com 20%
+    dele para guardar a melhor época. Risco = 1 - TCP prevista."""
+    torch.manual_seed(seed)
+    esc = StandardScaler().fit(Htr)
+    Xt, yt = torch.tensor(esc.transform(Htr), dtype=torch.float32), torch.tensor(tcp_tr, dtype=torch.float32)
+    rede = nn.Sequential(nn.Linear(Xt.shape[1], 32), nn.ReLU(), nn.Linear(32, 1), nn.Sigmoid())
+    opt = torch.optim.Adam(rede.parameters(), lr=1e-2, weight_decay=1e-3)
+    perm = torch.randperm(len(yt), generator=torch.Generator().manual_seed(seed))
+    va, tr = perm[: max(1, len(yt) // 5)], perm[max(1, len(yt) // 5):]
+    melhor, estado = np.inf, None
+    for ep in range(epocas):
+        opt.zero_grad()
+        ((rede(Xt[tr])[:, 0] - yt[tr]) ** 2).mean().backward()
+        opt.step()
+        if ep % 10 == 9:
+            with torch.no_grad():
+                perda = ((rede(Xt[va])[:, 0] - yt[va]) ** 2).mean().item()
+            if perda < melhor:
+                melhor, estado = perda, {k: v.clone() for k, v in rede.state_dict().items()}
+    rede.load_state_dict(estado)
+    with torch.no_grad():
+        return 1 - rede(torch.tensor(esc.transform(Hte), dtype=torch.float32))[:, 0].numpy()
+
+# ---------------------------------------------------------------- interpretabilidade da v9 (rodada 3)
+def interpretar_tsk(fis, limiar_termo=0.5, limiar_sobrep=0.7, limiar_risco=0.5, pontos=101):
+    """Medidas de uma v9 TSK treinada (entradas na escala [0, 1]):
+    - termos por regra: entradas cuja pertinência gaussiana varia pelo menos `limiar_termo` dentro de [0, 1]
+      (as outras valem quase o mesmo em todo o domínio e não discriminam nada);
+    - risco no centro de cada regra: sigmoide do consequente avaliado no próprio centro;
+    - regras contraditórias: pares cujos antecedentes se sobrepõem (Jaccard fuzzy médio nas entradas) pelo menos
+      `limiar_sobrep` e cujos riscos no centro diferem pelo menos `limiar_risco`."""
+    nuc = fis.nucleo
+    c, s = nuc.c.detach().numpy(), nuc.log_s.exp().detach().numpy()
+    dth = (nuc.theta[:, 1, :] - nuc.theta[:, 0, :]).detach().numpy()
+    db = (nuc.b[:, 1] - nuc.b[:, 0]).detach().numpy()
+    L = len(c)
+    x = np.linspace(0, 1, pontos)
+    mu = np.exp(-0.5 * ((x[None, None, :] - c[:, :, None]) / s[:, :, None]) ** 2)      # (L, n, pontos)
+    termos = ((mu.max(-1) - mu.min(-1)) >= limiar_termo).sum(1)
+    risco = 1 / (1 + np.exp(-((dth * c).sum(1) + db)))
+    pares = contra = 0
+    for i in range(L):
+        for j in range(i + 1, L):
+            pares += 1
+            jac = (np.minimum(mu[i], mu[j]).sum(-1) / (np.maximum(mu[i], mu[j]).sum(-1) + EPS)).mean()
+            contra += int(jac >= limiar_sobrep and abs(risco[i] - risco[j]) >= limiar_risco)
+    return dict(regras=L, termos_media=float(termos.mean()), termos_min=int(termos.min()), termos_max=int(termos.max()),
+                entradas=c.shape[1], pares_de_regras=pares, regras_contraditorias=contra,
+                riscos_no_centro=";".join(f"{r:.2f}" for r in risco))
+
 # ---------------------------------------------------------------- 3) métricas do risco
 def aurc(risco, erro):
     ordem = np.argsort(risco, kind="stable")                       # aceita primeiro os de menor risco
@@ -168,6 +291,8 @@ def aurc(risco, erro):
 def avaliar_risco(risco, erro, probabilidade=True, bins=15):
     r = dict(auroc=roc_auc_score(erro, risco), aupr_erro=average_precision_score(erro, risco), aurc=aurc(risco, erro))
     r["e_aurc"] = r["aurc"] - aurc(erro.astype(float), erro)      # AURC ideal: todos os acertos antes dos erros
+    acc = 1 - erro.mean()                                          # AUGRC (Traub et al. 2024), forma fechada p/ erro 0/1
+    r["augrc"] = (1 - r["auroc"]) * acc * (1 - acc) + 0.5 * (1 - acc) ** 2
     if probabilidade:
         r["brier"] = ((risco - erro) ** 2).mean()
         ece = 0.0
@@ -179,12 +304,20 @@ def avaliar_risco(risco, erro, probabilidade=True, bins=15):
     return r
 
 # ---------------------------------------------------------------- 4) uma combinação dataset x semente x ruído
-def rodar_deteccao(arq, limpos, versoes=("tsk", "cc")):
+def rodar_deteccao(arq, limpos, versoes=("tsk",)):
+    """Devolve (linhas de métricas, linhas de interpretabilidade da v9 TSK)."""
     d = np.load(arq)
     y, yhat, prob, P, Hpen = d["y"], d["yhat"], d["prob"], d["P"], d["Hpen"]
     i_fis, i_te, seed = d["i_fis"], d["i_te"], int(d["seed"])
     nome = os.path.basename(arq).split("__")[0]
     erro = (yhat != y).astype(int)
+    K, ar = int(d["K"]), np.arange(len(y))
+    tem_novos = "prob_ens" in d.files                              # caches da rodada 3 (com ensemble, MC dropout e X)
+    if tem_novos:
+        prob_todas = np.concatenate([prob[None], d["prob_ens"]])  # rede base + redes extras
+        risco_ens = 1 - prob_todas[:, ar, yhat].mean(0)          # erro detectado continua o da rede base
+        risco_mc = 1 - d["prob_mc"][ar, yhat]
+        Xpad = d["X"]
     ps_ = np.sort(prob, 1)
     margem_rede, entropia_rede = ps_[:, -1] - ps_[:, -2], -(prob * np.log(prob + EPS)).sum(1)
     F = np.stack([d[f"g_{m}"] for m in V9_GLOBAIS] + [d[f"c_{m}"] for m in V9_CLASSE] + [margem_rede, entropia_rede], 1)
@@ -211,6 +344,11 @@ def rodar_deteccao(arq, limpos, versoes=("tsk", "cc")):
             "DOCTOR": (1 - (prob ** 2).sum(1), False),
             "distância kNN (δ)": (d["g_delta"], False),
         }
+        if tem_novos:
+            n_ens = len(prob_todas)
+            scores[f"ensemble de {n_ens} redes"] = (risco_ens, True)
+            scores["MC dropout"] = (risco_mc, True)
+            scores["Trust Score (Jiang 2018)"] = (trust_score(Xpad[i_sub], y[i_sub], Xpad, yhat, K), False)
         for k, (s, pr) in scores.items():
             linhas.append(dict(base, metodo=k, **avaliar_risco(s[i_te], ete, probabilidade=pr)))
         aprendidos = {
@@ -221,11 +359,65 @@ def rodar_deteccao(arq, limpos, versoes=("tsk", "cc")):
         }
         for k, f in aprendidos.items():
             linhas.append(dict(base, metodo=k, **avaliar_risco(f(), ete)))
+        if tem_novos:
+            linhas.append(dict(base, metodo="REL-U (Dadalto 2024)", **avaliar_risco(rel_u(prob[i_sub], etr, prob[i_te], seed), ete,
+                                                                                    probabilidade=False)))
+            linhas.append(dict(base, metodo="ConfidNet (Corbière 2019)",
+                               **avaliar_risco(confidnet(Hpen[i_sub], prob[i_sub, y[i_sub]], Hpen[i_te], seed), ete)))
         for modelo in versoes:
             risco, L, lam, fis = fis_risco_escolhido(Fn[i_sub], etr, Fn[i_te], modelo, seed)
             linhas.append(dict(base, metodo=f"v9 fuzzy ({'TSK' if modelo == 'tsk' else 'CC-integral'})", regras_L=L, lam=lam,
                                **avaliar_risco(risco, ete)))
-    return linhas
+            if modelo == "tsk":
+                regras.append(dict(base, lam=lam, **interpretar_tsk(fis)))
+    return linhas, regras
+
+# ---------------------------------------------------------------- 5) estatística com o dataset como unidade
+def _holm(p):
+    p = np.asarray(p, float); o = np.argsort(p); adj = np.empty_like(p); run = 0.0
+    for i, j in enumerate(o):
+        run = max(run, (len(p) - i) * p[j]); adj[j] = min(1.0, run)
+    return adj
+
+def analisar(arquivos, ajuste, saida, v9="v9 fuzzy (TSK)", metricas=("auroc", "aurc", "augrc", "aupr_erro")):
+    """Média das sementes dentro de cada dataset; Wilcoxon pareado da v9 contra cada concorrente com Holm, por grupo
+    (teste/ajuste), métrica e nível de ruído, e também com dataset x ruído juntos. Diferença positiva = v9 melhor."""
+    from scipy.stats import wilcoxon
+    os.makedirs(saida, exist_ok=True)
+    r = pd.concat([pd.read_csv(f) for f in arquivos], ignore_index=True)
+    r = r[~r.metodo.str.startswith("(pulado")]
+    if "limpos_por_classe" in r:
+        r = r[r.limpos_por_classe.astype(str) == "todos"]
+    r["grupo"] = np.where(r.dataset.isin(ajuste), "ajuste", "teste")
+    m = r.groupby(["grupo", "ruido", "dataset", "metodo"])[list(metricas)].mean().reset_index()
+    m.to_csv(os.path.join(saida, "medias_por_dataset.csv"), index=False)
+    for met in metricas:                                           # tabela: média entre datasets
+        t = m.groupby(["grupo", "metodo", "ruido"])[met].mean().unstack("ruido")
+        t["n_datasets"] = m.groupby(["grupo", "metodo"]).dataset.nunique()
+        t.round(4).to_csv(os.path.join(saida, f"tabela_{met}.csv"))
+    linhas = []
+    for grupo, g in m.groupby("grupo"):
+        for met in metricas:
+            sinal = -1 if met in ("aurc", "augrc") else 1
+            for nivel in sorted(g.ruido.unique()) + ["todos"]:
+                gg = g if nivel == "todos" else g[g.ruido == nivel]
+                piv = gg.pivot_table(index=["dataset", "ruido"], columns="metodo", values=met)
+                if v9 not in piv:
+                    continue
+                bloco = []
+                for c in [c for c in piv.columns if c != v9]:
+                    dd = (sinal * (piv[v9] - piv[c])).dropna()
+                    if len(dd) < 2:
+                        continue
+                    p = wilcoxon(dd, zero_method="zsplit").pvalue if (dd != 0).any() else 1.0
+                    bloco.append(dict(grupo=grupo, metrica=met, ruido=nivel, contra=c, unidades=len(dd), dif_media=dd.mean(),
+                                      v9_ganha=int((dd > 0).sum()), v9_perde=int((dd < 0).sum()), p=p))
+                for b, ph in zip(bloco, _holm([b["p"] for b in bloco])):
+                    b["p_holm"] = ph
+                linhas += bloco
+    t = pd.DataFrame(linhas)
+    t.round(4).to_csv(os.path.join(saida, "testes_v9_por_dataset.csv"), index=False)
+    return m, t
 
 def main():
     ap = argparse.ArgumentParser(description="v9: risco de erro da rede com regras fuzzy")
@@ -233,25 +425,46 @@ def main():
     a1 = sub.add_parser("extrair"); a1.add_argument("csvs", nargs="+")
     a1.add_argument("--ruido", nargs="*", type=float, default=[0.0, 0.2, 0.4])
     a1.add_argument("--sementes", nargs="*", type=int, default=[42, 7, 2026, 1, 2]); a1.add_argument("--cache", required=True)
-    a2 = sub.add_parser("detectar"); a2.add_argument("cache"); a2.add_argument("--limpos", nargs="*", default=["50", "todos"])
+    a1.add_argument("--dropout", type=float, default=0.1, help="dropout da rede (0 desliga; o MC dropout precisa > 0)")
+    a1.add_argument("--ens", type=int, default=4, help="redes extras do ensemble (além da rede base)")
+    a1.add_argument("--mc", type=int, default=20, help="passadas de MC dropout")
+    a1.add_argument("--parte", default="1/1", help="i/n: roda só a i-ésima de n fatias (para rodar n processos em paralelo)")
+    a2 = sub.add_parser("detectar"); a2.add_argument("cache"); a2.add_argument("--limpos", nargs="*", default=["todos"])
     a2.add_argument("--saida", required=True); a2.add_argument("--filtro", default="")
+    a2.add_argument("--versoes", nargs="*", default=["tsk"], help="tsk e/ou cc")
+    a2.add_argument("--parte", default="1/1", help="i/n: só a i-ésima de n fatias dos arquivos do cache")
+    a3 = sub.add_parser("analisar"); a3.add_argument("resultados", nargs="+", help="resultados.csv (um ou vários)")
+    a3.add_argument("--ajuste", nargs="*", default=["satimage", "page_blocks", "vehicle", "texture", "waveform_40", "segmentation"],
+                    help="datasets usados para ajustar a v9: relatados à parte, fora do teste principal")
+    a3.add_argument("--saida", required=True)
     a = ap.parse_args()
+    fatia = lambda lista: lista[int(a.parte.split("/")[0]) - 1::int(a.parte.split("/")[1])]
     if a.cmd == "extrair":
         os.makedirs(a.cache, exist_ok=True)
-        for r in a.ruido:
-            for c in a.csvs:
-                for s in a.sementes:
-                    t0 = time.time(); extrair(c, s, r, a.cache)
-                    print(f"extraído {os.path.basename(c)} semente {s} ruído {r:.0%} ({time.time() - t0:.0f}s)", flush=True)
-    else:
+        tarefas = fatia([(r, c, s) for r in a.ruido for c in a.csvs for s in a.sementes])
+        for r, c, s in tarefas:
+            t0 = time.time(); extrair(c, s, r, a.cache, dropout=a.dropout, n_ens=a.ens, n_mc=a.mc)
+            print(f"extraído {os.path.basename(c)} semente {s} ruído {r:.0%} ({time.time() - t0:.0f}s)", flush=True)
+    elif a.cmd == "detectar":
         os.makedirs(a.saida, exist_ok=True)
         limpos = [None if v == "todos" else int(v) for v in a.limpos]
-        arqs = sorted(f for f in glob.glob(os.path.join(a.cache, "*.npz")) if a.filtro in os.path.basename(f))
-        linhas = []
+        arqs = fatia(sorted(f for f in glob.glob(os.path.join(a.cache, "*.npz")) if a.filtro in os.path.basename(f)))
+        sufixo = "" if a.parte == "1/1" else "_" + a.parte.replace("/", "de")
+        f_res, f_int = os.path.join(a.saida, f"resultados{sufixo}.csv"), os.path.join(a.saida, f"interpretabilidade{sufixo}.csv")
+        linhas = pd.read_csv(f_res).to_dict("records") if os.path.exists(f_res) else []
+        regras = pd.read_csv(f_int).to_dict("records") if os.path.exists(f_int) else []
+        feitos = {os.path.basename(f) for f in pd.read_csv(f_res).get("arquivo", [])} if os.path.exists(f_res) else set()
         for f in arqs:
-            t0 = time.time(); linhas += rodar_deteccao(f, limpos)
-            pd.DataFrame(linhas).to_csv(os.path.join(a.saida, "resultados.csv"), index=False)
+            if os.path.basename(f) in feitos:                     # retomada: arquivo já detectado
+                continue
+            t0 = time.time(); li, re = rodar_deteccao(f, limpos, tuple(a.versoes))
+            if not li:                                             # sem erros suficientes: marca como feito mesmo assim
+                li = [dict(dataset=os.path.basename(f).split("__")[0], metodo="(pulado: poucos erros)")]
+            linhas += [dict(x, arquivo=os.path.basename(f)) for x in li]; regras += re
+            pd.DataFrame(linhas).to_csv(f_res, index=False); pd.DataFrame(regras).to_csv(f_int, index=False)
             print(f"detectado {os.path.basename(f)} ({time.time() - t0:.0f}s)", flush=True)
+    else:
+        analisar(a.resultados, a.ajuste, a.saida)
 
 if __name__ == "__main__":
     main()

@@ -64,10 +64,12 @@ def dividir(X, y, seed):
 
 # ---------------------------------------------------------------- 2. rede e sondas
 class MLP(nn.Module):
-    def __init__(self, d, K, largura=64, camadas=6):
+    def __init__(self, d, K, largura=64, camadas=6, dropout=0.0):
+        """dropout > 0: Dropout depois de cada ReLU (desligado em eval; o MC dropout liga só essas camadas)."""
         super().__init__()
         dims = [d] + [largura] * camadas
-        self.blocos = nn.ModuleList(nn.Sequential(nn.Linear(a, b), nn.ReLU()) for a, b in zip(dims[:-1], dims[1:]))
+        extra = (lambda: [nn.Dropout(dropout)]) if dropout > 0 else (lambda: [])
+        self.blocos = nn.ModuleList(nn.Sequential(nn.Linear(a, b), nn.ReLU(), *extra()) for a, b in zip(dims[:-1], dims[1:]))
         self.cabeca = nn.Linear(largura, K)
 
     def forward(self, x, todas=False):
@@ -77,11 +79,11 @@ class MLP(nn.Module):
         out = self.cabeca(x)
         return (out, hs) if todas else out
 
-def treinar_rede(X, y, K, seed, epocas=100, parada=False, paciencia=10, minimo=20):
+def treinar_rede(X, y, K, seed, epocas=100, parada=False, paciencia=10, minimo=20, dropout=0.0):
     """parada=True: 20% do próprio treino da rede (com os MESMOS rótulos ruidosos, sem usar nenhum rótulo limpo)
     viram validação; guarda a época de menor perda nela e para após `paciencia` épocas sem melhora."""
     torch.manual_seed(seed)
-    rede = MLP(X.shape[1], K)
+    rede = MLP(X.shape[1], K, dropout=dropout)
     opt = torch.optim.Adam(rede.parameters(), lr=1e-3, weight_decay=1e-4)
     i_tr = np.arange(len(y))
     if parada:
