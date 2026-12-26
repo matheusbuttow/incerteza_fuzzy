@@ -276,8 +276,16 @@ def main():
         r = pd.read_csv(a.resultados)
         r = r[r.pool == a.pool]
         tmp = os.path.join(a.saida, f"_pool{a.pool}.csv"); os.makedirs(a.saida, exist_ok=True); r.to_csv(tmp, index=False)
-        de.analisar([tmp], AJUSTE_V9, a.saida, focais=a.focais, novos=TESTE_NOVO_R4, metricas=("auroc", "augrc", "aurc"))
+        # artigo 2: os 36 datasets são todos de desenvolvimento, num grupo só ("teste" na saída de de.analisar)
+        de.analisar([tmp], [], a.saida, focais=a.focais, novos=[], metricas=("auroc", "augrc", "aurc"))
+        os.replace(os.path.join(a.saida, "testes_v9_por_dataset.csv"), os.path.join(a.saida, "testes_agregacao.csv"))
         os.remove(tmp)
+        pesos = os.path.join(os.path.dirname(a.resultados), "shapley_agregacao.csv")
+        if os.path.exists(pesos):                                   # Shapley e interação médios por nível de ruído
+            s = pd.read_csv(pesos)
+            s = s[(s.pool == a.pool) & s.metodo.str.startswith("Choquet")]
+            cols = [c for c in s.columns if c.startswith(("shapley_", "interacao_"))]
+            s.groupby(["metodo", "ruido"])[cols].mean().dropna(axis=1, how="all").round(4).to_csv(os.path.join(a.saida, "shapley_resumo.csv"))
     else:
         comparar(a.base, a.nova, a.metodo)
 
