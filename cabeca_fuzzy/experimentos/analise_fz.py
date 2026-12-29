@@ -30,7 +30,8 @@ NOMES = {"fz_gbm": "gradient boosting", "fz_rf": "random forest", "fz_ftree": "�
          "fz_cvx_tsk2": "TSK 2 regras convexo", "fz_cvx_tsk3": "TSK 3 regras convexo"}
 
 
-def carregar(dirs_fz, ruido):
+def carregar(dirs_fz, ruido, ignorar=(), base=None, opcionais=()):
+    """ignorar: métodos (ex.: 'ftree') cujas chaves não são lidas destas pastas."""
     linhas, regras = [], []
     global falhas
     falhas = []
@@ -39,9 +40,9 @@ def carregar(dirs_fz, ruido):
     for d in dirs_fz:                                            # registra antes todos os métodos, para que uma falha vire risco constante
         for q in glob.glob(os.path.join(d, padrao)):
             for k in np.load(q, allow_pickle=True).files:
-                if k.startswith("r_v9z0_fz_"):
+                if k.startswith("r_v9z0_fz_") and k[len("r_v9z0_fz_"):] not in ignorar:
                     sl.METODOS.setdefault(k[2:], "v9-z0 " + k[len("r_v9z0_"):])
-    for f in sorted(glob.glob(os.path.join(BASE, padrao))):
+    for f in sorted(glob.glob(os.path.join(base or BASE, padrao))):
         nome = os.path.basename(f)
         z = np.load(f)
         if "pulado" in z.files:
@@ -56,13 +57,15 @@ def carregar(dirs_fz, ruido):
             q = os.path.join(d, nome)
             if not os.path.exists(q):
                 continue
-            achou += 1
+            achou += 0 if d in opcionais else 1
             zf = np.load(q, allow_pickle=True)
             if "pulado" in zf.files:
                 achou = -99
                 continue
             assert np.array_equal(zf["erro"], z["erro"]), nome                       # mesma ordem dos exemplos de teste
             for k in zf.files:
+                if k.startswith("r_v9z0_fz_") and k[len("r_v9z0_fz_"):] in ignorar:
+                    continue
                 if k.startswith("r_v9z0_fz_"):
                     z[k] = zf[k]
                     mt = k[len("r_v9z0_fz_"):]
@@ -73,7 +76,7 @@ def carregar(dirs_fz, ruido):
                     print("falha", nome, k, str(zf[k])[:120])
                     falhas.append(dict(dataset=str(z["dataset"]), semente=int(z["semente"]), metodo=f"fz_{k[6:]}",
                                        erro=str(zf[k])[:200]))
-        if achou < len(dirs_fz):                                 # caso ainda não rodado em alguma pasta: fica de fora
+        if achou < len([d for d in dirs_fz if d not in opcionais]) or achou < 0:                                 # caso ainda não rodado em alguma pasta: fica de fora
             continue
         for k in sl.METODOS:                                     # método que falhou neste caso: risco constante (não recusa melhor que o acaso)
             if k.startswith("v9z0_") and f"r_{k}" not in z:
@@ -83,7 +86,10 @@ def carregar(dirs_fz, ruido):
     df["chave"] = df["metodo"].map({v: k for k, v in sl.METODOS.items()})
     df["chave"] = df["chave"].fillna(df["metodo"]).str.replace("v9z0_", "", regex=False).str.replace("v9-z0 ", "", regex=False)
     df["nome"] = df["chave"].map(lambda c: NOMES.get(c, sl.METODOS.get(c, c)))
-    return df, pd.DataFrame(regras)
+    rg = pd.DataFrame(regras)
+    if len(rg):                                                  # a última pasta que tem o método vale (como nos riscos)
+        rg = rg.drop_duplicates(["dataset", "semente", "ruido", "metodo"], keep="last")
+    return df, rg
 
 
 def testes(df, ref="lr_viz", metricas=("auroc", "augrc", "acc_80")):

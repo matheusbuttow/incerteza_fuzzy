@@ -55,19 +55,40 @@ class Base:
         return np.hstack([z, self.s * ((1 - v) ** 2 - 0.25) * 4 * z, self.s * (v ** 2 - 0.25) * 4 * z])
 
 
-def _grade(tipo):
+def _grade(tipo, d=21):
+    vs = [v for v in VARS if VARS[v] < d]
     if tipo == "lr_rcv":
         return [dict(tipo="lr", s=0.0)]
     if tipo == "gamfz":
         return [dict(tipo="gamfz", s=s) for s in ESCALAS]
-    return [dict(tipo=tipo, s=0.0)] + [dict(tipo=tipo, s=s, v=v) for v in VARS for s in ESCALAS[1:]]
+    return [dict(tipo=tipo, s=0.0)] + [dict(tipo=tipo, s=s, v=v) for v in vs for s in ESCALAS[1:]]
+
+
+def erro_vizinhos(Xtr, etr, Xte, k=10, m=2.0):
+    """kNN fuzzy de Keller, Gray & Givens (1985) para a classe 'erro', no espaço das 21 entradas padronizadas:
+    u(x) = sum_j e_j d_j^(-2/(m-1)) / sum_j d_j^(-2/(m-1)) sobre os k vizinhos limpos. No treino, deixa o próprio
+    exemplo de fora. Devolve (u_treino, u_teste) em [0, 1]."""
+    from sklearn.neighbors import NearestNeighbors
+    esc = StandardScaler().fit(Xtr); A, B = esc.transform(Xtr), esc.transform(Xte)
+    k = min(k, len(A) - 1)
+    nn = NearestNeighbors(n_neighbors=k + 1).fit(A)
+
+    def u(d, i):
+        w = 1.0 / np.maximum(d, 1e-9) ** (2 / (m - 1))
+        return (w * etr[i]).sum(1) / w.sum(1)
+    d, i = nn.kneighbors(A); utr = u(d[:, 1:], i[:, 1:])
+    d, i = nn.kneighbors(B, n_neighbors=k); ute = u(d, i)
+    return utr, ute
+
+
+VARS["erro_vizinhos"] = 21
 
 
 def ajustar(tipo, Xtr, ytr, Xte, seed, reps=2):
     cv = RepeatedStratifiedKFold(n_splits=3, n_repeats=reps, random_state=seed)
     dobras = list(cv.split(Xtr, ytr))
     melhor = None
-    for g in _grade(tipo):
+    for g in _grade(tipo, Xtr.shape[1]):
         for C in CS:
             ll = []
             for tr, va in dobras:
@@ -80,3 +101,45 @@ def ajustar(tipo, Xtr, ytr, Xte, seed, reps=2):
     b = Base(**g).fit(Xtr)
     m = LogisticRegression(C=C, solver="newton-cholesky", max_iter=300).fit(b(Xtr), ytr)
     return m.predict_proba(b(Xte))[:, 1], g, C, m
+
+
+# ---------------------------------------------------------------- correção fuzzy em cima do ensemble (offset)
+def _logistica_offset(Z, y, o, C, w0=None):
+    """Logística com termo fixo o (offset) e penalização L2 1/(2C)|w|^2 (intercepto livre). L-BFGS."""
+    from scipy.optimize import minimize
+    n, p = Z.shape
+
+    def f(t):
+        b, w = t[0], t[1:]
+        eta = o + b + Z @ w
+        ll = np.logaddexp(0, eta) - y * eta
+        g = 1 / (1 + np.exp(-eta)) - y
+        return ll.sum() + 0.5 / C * (w @ w), np.concatenate([[g.sum()], Z.T @ g + w / C])
+    t0 = np.zeros(p + 1) if w0 is None else w0
+    return minimize(f, t0, jac=True, method="L-BFGS-B", options=dict(maxiter=500)).x
+
+
+def ajustar_offset(tipo, Xtr, ytr, Xte, rtr, rte, seed, reps=1):
+    """Parte do risco do ensemble profundo (logit de rtr/rte) e aprende só a correção: logit = logit(r_ens) + b + w' phi(x),
+    phi = entradas padronizadas ('lr'), TSK de 2 regras ('tsk2') ou termos fuzzy aditivos ('gamfz'). C muito pequeno
+    deixa w ~ 0, e o risco ordena os exemplos como o ensemble sozinho."""
+    lg = lambda r: np.log(np.clip(r, 1e-4, 1 - 1e-4) / (1 - np.clip(r, 1e-4, 1 - 1e-4)))
+    otr, ote = lg(rtr), lg(rte)
+    cv = RepeatedStratifiedKFold(n_splits=3, n_repeats=reps, random_state=seed)
+    dobras = list(cv.split(Xtr, ytr))
+    grade = [dict(tipo="lr", s=0.0)] if tipo == "lr" else [g for g in _grade(tipo, Xtr.shape[1]) if g["s"] > 0] + [dict(tipo="lr", s=0.0)]
+    melhor = None
+    for g in grade:
+        for C in [1e-4] + CS:
+            ll = []
+            for tr, va in dobras:
+                b = Base(**g).fit(Xtr[tr]); Z = b(Xtr[tr])
+                t = _logistica_offset(Z, ytr[tr], otr[tr], C)
+                eta = ote_va = otr[va] + t[0] + b(Xtr[va]) @ t[1:]
+                ll.append(log_loss(ytr[va], 1 / (1 + np.exp(-eta)), labels=[0, 1]))
+            if melhor is None or np.mean(ll) < melhor[0] - 1e-12:
+                melhor = (np.mean(ll), g, C)
+    _, g, C = melhor
+    b = Base(**g).fit(Xtr)
+    t = _logistica_offset(b(Xtr), ytr, otr, C)
+    return 1 / (1 + np.exp(-(ote + t[0] + b(Xte) @ t[1:]))), g, C, t

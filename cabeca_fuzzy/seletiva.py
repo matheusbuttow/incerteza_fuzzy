@@ -61,14 +61,21 @@ def riscos_caso(arq, k=10, m=2.0):
     r["doctor_T"] = 1 - (pT[i_te] ** 2).sum(1)
     r["relu"] = de.rel_u(prob[i_sub], etr, prob[i_te], seed)
     r["confidnet"] = de.confidnet(Hpen[i_sub], prob[i_sub, y[i_sub]], Hpen[i_te], seed)
-    r["v9"], L9, lam9, _ = de.fis_risco_escolhido(Fn[i_sub], etr, Fn[i_te], "tsk", seed)
+    rapido = os.environ.get("SELETIVA_SEM_V9") == "1"                # confirmação: pula a v9 e a v9-z (TSK lentos)
+    if rapido:
+        r["v9"], L9, lam9 = np.zeros(len(i_te)), np.nan, np.nan
+    else:
+        r["v9"], L9, lam9, _ = de.fis_risco_escolhido(Fn[i_sub], etr, Fn[i_te], "tsk", seed)
     Hs = StandardScaler().fit(Hpen[i_sub]).transform(Hpen)        # vizinhos limpos, como em rodada4
     pos = np.full(len(y), -1); pos[i_sub] = np.arange(len(i_sub))
     viz = de.knn_fuzzy(Hs[i_sub], y[i_sub], Hs, K, k=k, m=m, pos_ref=pos)[ar, yhat]
     F21 = np.column_stack([F, viz]); Fn21 = de.ecdf_cols(F21[i_fis], F21)
     r["lr_viz"] = de.lr_binaria(Fn21[i_sub], etr, Fn21[i_te], seed)
-    r["v9z"], L, lam, fis = de.fis_risco_escolhido(Fn21[i_sub], etr, Fn21[i_te], "tsk", seed)
-    regras = de.interpretar_tsk(fis)
+    if rapido:
+        r["v9z"], L, lam, regras = np.zeros(len(i_te)), np.nan, np.nan, {"termos_media": np.nan}
+    else:
+        r["v9z"], L, lam, fis = de.fis_risco_escolhido(Fn21[i_sub], etr, Fn21[i_te], "tsk", seed)
+        regras = de.interpretar_tsk(fis)
     return dict(**{f"r_{c}": v for c, v in r.items()}, erro=ete, temperatura=T, L_v9z=L, lam_v9z=lam, L_v9=L9, lam_v9=lam9,
                 termos_por_regra=regras["termos_media"], dataset=os.path.basename(arq).split("__")[0],
                 semente=seed, ruido=float(d["ruido"]), n_limpos=len(i_sub), K=K)

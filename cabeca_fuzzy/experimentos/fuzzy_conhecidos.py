@@ -22,6 +22,7 @@ import warnings
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # flr.py e fuzzy_lr.py (o Python daqui roda em modo seguro)
 import numpy as np  # noqa: E402
 from sklearn.model_selection import StratifiedKFold  # noqa: E402
 from sklearn.metrics import log_loss  # noqa: E402
@@ -84,7 +85,14 @@ def ajustar(metodo, Xtr, etr, Xte, seed):
         _remendar_fuzzytree()
         from fuzzytree import FuzzyDecisionTreeClassifier
         f = lambda g: FuzzyDecisionTreeClassifier(max_depth=g, min_membership_leaf=5.0)
-        d = _cv_escolhe(f, [2, 3, 4], Xtr, etr, seed)
+        # a profundidade é escolhida numa subamostra estratificada de até 600 exemplos (a fuzzytree é Python puro:
+        # a validação no conjunto inteiro levava 80 s por caso nos datasets grandes)
+        if len(etr) > 600:
+            from sklearn.model_selection import train_test_split
+            iv, _ = train_test_split(np.arange(len(etr)), train_size=600, stratify=etr, random_state=seed)
+        else:
+            iv = np.arange(len(etr))
+        d = _cv_escolhe(f, [2, 3, 4], Xtr[iv], etr[iv], seed)
         if metodo == "ftree":
             m = f(d).fit(Xtr, etr)
             return m.predict_proba(Xte)[:, 1], m.get_n_leaves(), m.get_n_leaves() * m.get_depth()
@@ -133,7 +141,11 @@ def ajustar(metodo, Xtr, etr, Xte, seed):
         return m.predict_proba(G(Xte))[:, 1], nz, nz
     if metodo.startswith("cvx_"):                               # base de regras ajustada como logística convexa (fuzzy_lr.py)
         import fuzzy_lr
-        r, g, C, m = fuzzy_lr.ajustar(metodo[4:], Xtr, etr, Xte, seed, reps=1)
+        tipo = metodo[4:]
+        if tipo.endswith("_ke"):                                # 22ª entrada: kNN fuzzy de erro no espaço das 21 entradas
+            utr, ute = fuzzy_lr.erro_vizinhos(Xtr, etr, Xte)
+            Xtr, Xte, tipo = np.column_stack([Xtr, utr]), np.column_stack([Xte, ute]), tipo[:-3]
+        r, g, C, m = fuzzy_lr.ajustar(tipo, Xtr, etr, Xte, seed, reps=1)
         d = Xtr.shape[1]
         if g["s"] == 0:
             nr = 1                                              # caiu na logística: uma regra só
@@ -152,6 +164,23 @@ def ajustar(metodo, Xtr, etr, Xte, seed):
 ESCOLHAS = {}
 
 
+def entradas_ensemble(arq):
+    """Risco do ensemble profundo (rede base + 4 redes extras, já treinadas no cache) e do MC dropout:
+    1 - média das probabilidades da classe prevista pela rede base. Devolve os riscos crus no teste e a coluna do
+    ensemble normalizada pela ECDF do conjunto limpo (para usar como 22ª entrada), no limpo e no teste."""
+    import analise_features as af
+    import deteccao_erro as de
+    d = np.load(arq)
+    y, yhat, i_fis, i_te, seed = d["y"], d["yhat"], d["i_fis"], d["i_te"], int(d["seed"])
+    ar = np.arange(len(y))
+    pt = np.concatenate([d["prob"][None], d["prob_ens"]])
+    r_ens = 1 - pt[:, ar, yhat].mean(0)
+    r_mc = 1 - d["prob_mc"][ar, yhat]
+    i_sub = af.subamostrar(y, i_fis, None, seed)
+    col = de.ecdf_cols(r_ens[i_fis, None], r_ens[:, None])[:, 0]
+    return r_ens[i_te], r_mc[i_te], col[i_sub], col[i_te], r_ens[i_sub]
+
+
 def caso(arq, metodos):
     warnings.filterwarnings("ignore")
     ESCOLHAS.clear()
@@ -159,10 +188,23 @@ def caso(arq, metodos):
     if not (2 <= etr.sum() <= len(etr) - 2 and 0 < ete.sum() < len(ete)):
         return None
     out = dict(erro=ete, dataset=os.path.basename(arq).split("__")[0], semente=seed, ruido=ruido)
+    ens = entradas_ensemble(arq) if any(("ens" in m) or m == "mc" or m.startswith("off_") for m in metodos) else None
     for mt in metodos:
         t0 = time.time()
         try:
-            r, nr, nt = ajustar(mt, Xtr, etr, Xte, seed)
+            if mt in ("ens", "mc"):                             # concorrentes tradicionais: ensemble profundo e MC dropout
+                r, nr, nt = (ens[0] if mt == "ens" else ens[1]), np.nan, np.nan
+            elif mt.startswith("off_"):                         # correção fuzzy sobre o risco do ensemble (offset)
+                import fuzzy_lr
+                r, g, C, t = fuzzy_lr.ajustar_offset(mt[4:], Xtr, etr, Xte, ens[4], ens[0], seed)
+                nr = 1 if g["s"] == 0 else {"tsk2": 2, "gamfz": 1 + 3 * Xtr.shape[1]}.get(g["tipo"], 1)
+                nt = int((np.abs(t[1:]) > 1e-6).sum()); ESCOLHAS[mt] = dict(s=g["s"], v=g.get("v", ""), C=C)
+            elif mt.endswith("_ens"):                           # mesmo método com o risco do ensemble como 22ª entrada
+                r, nr, nt = ajustar(mt[:-4], np.column_stack([Xtr, ens[2]]), etr, np.column_stack([Xte, ens[3]]), seed)
+                if mt[:-4] in ESCOLHAS:                         # aqui a variável 21 do TSK é o risco do ensemble
+                    ESCOLHAS[mt] = ESCOLHAS.pop(mt[:-4])
+            else:
+                r, nr, nt = ajustar(mt, Xtr, etr, Xte, seed)
             out[f"r_v9z0_fz_{mt}"] = np.asarray(r, float)
         except Exception as exc:                                # registra a falha e segue com os outros métodos
             out[f"falha_{mt}"] = repr(exc)[:300]; nr = nt = np.nan
@@ -178,6 +220,7 @@ if __name__ == "__main__":
     ap.add_argument("--ruido", default="40"); ap.add_argument("--parte", default="1/1")
     ap.add_argument("--metodos", default=",".join(METODOS))
     ap.add_argument("--apenas", default="", help="só estes datasets, separados por vírgula")
+    ap.add_argument("--pular-se-tem", default="", help="PASTA:CHAVE: pula o caso se o arquivo dele nessa pasta já tem a chave")
     a = ap.parse_args()
     os.makedirs(a.saida, exist_ok=True)
     i, n = map(int, a.parte.split("/"))
@@ -191,6 +234,11 @@ if __name__ == "__main__":
         dest = os.path.join(a.saida, os.path.basename(f))
         if os.path.exists(dest):
             continue
+        if a.pular_se_tem:
+            pasta, chave = a.pular_se_tem.split(":")
+            q = os.path.join(pasta, os.path.basename(f))
+            if os.path.exists(q) and chave in np.load(q, allow_pickle=True).files:
+                continue
         t0 = time.time(); z = caso(f, ms)
         np.savez_compressed(dest, **(z if z is not None else dict(pulado=True)))
         print(f"fz {os.path.basename(f)} ({time.time() - t0:.0f}s)", flush=True)
